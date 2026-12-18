@@ -5,6 +5,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -19,6 +20,7 @@ import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -98,6 +100,7 @@ public class ChatPanel extends FrameLayout {
     private Set<String> lastFailed = Collections.emptySet();
     private Set<String> lastPending = Collections.emptySet();
     private View menuLayer;
+    private View viewerLayer;
 
     public ChatPanel(Context context, Listener listener, int statusBarHeightPx, int opacityPercent,
                      String draft) {
@@ -546,6 +549,14 @@ public class ChatPanel extends FrameLayout {
                             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
                 }
 
+                final String imgUrl = ImageLinks.imageUrlFor(m);
+                if (imgUrl != null) {
+                    View imgBox = buildImageBlock(imgUrl);
+                    LinearLayout.LayoutParams imgLp = new LinearLayout.LayoutParams(dp(200), dp(150));
+                    imgLp.topMargin = dp(4);
+                    wrap.addView(imgBox, imgLp);
+                }
+
                 String reaction = this.marks.reaction(m.key());
                 boolean starred = this.marks.isStarred(m.key());
                 if (reaction != null || starred) {
@@ -828,6 +839,118 @@ public class ChatPanel extends FrameLayout {
         }
     }
 
+    // ---- Pictures inside messages and the full screen viewer ----
+
+    private View buildImageBlock(final String url) {
+        final FrameLayout box = new FrameLayout(getContext());
+        box.setBackground(rounded(solidColor(C_INPUT), dp(12), solidColor(C_STROKE), 1));
+        box.setClickable(true);
+
+        final ImageView iv = new ImageView(getContext());
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        box.addView(iv, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        final TextView ph = new TextView(getContext());
+        ph.setText("Loading picture\u2026");
+        ph.setTextColor(C_MUTED);
+        ph.setTextSize(11);
+        ph.setGravity(Gravity.CENTER);
+        ph.setPadding(dp(8), dp(8), dp(8), dp(8));
+        box.addView(ph, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        box.setOnClickListener(v -> openViewer(url));
+
+        ImageLoader.get(getContext()).load(url, dp(200), new ImageLoader.Callback() {
+            @Override
+            public void onLoaded(Bitmap bitmap) {
+                if (bitmap == null || bitmap.isRecycled()) return;
+                iv.setImageBitmap(bitmap);
+                ph.setVisibility(View.GONE);
+            }
+
+            @Override
+            public void onFailed() {
+                ph.setText("Picture failed to load\n" + url);
+                ph.setTextColor(C_FAILED);
+                ph.setTextSize(10);
+            }
+        });
+        return box;
+    }
+
+    private void openViewer(final String url) {
+        closeViewer();
+        final FrameLayout layer = new FrameLayout(getContext());
+        layer.setBackgroundColor(0xFF000000);
+        layer.setClickable(true);
+
+        final ZoomImageView iv = new ZoomImageView(getContext());
+        FrameLayout.LayoutParams ivLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+        ivLp.topMargin = dp(48);
+        ivLp.bottomMargin = dp(48);
+        layer.addView(iv, ivLp);
+
+        final TextView status = new TextView(getContext());
+        status.setText("Loading picture\u2026");
+        status.setTextColor(C_TEXT);
+        status.setTextSize(13);
+        status.setGravity(Gravity.CENTER);
+        status.setPadding(dp(16), dp(16), dp(16), dp(16));
+        layer.addView(status, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        TextView close = new TextView(getContext());
+        close.setText("Close");
+        close.setTextColor(C_TEXT);
+        close.setTextSize(14);
+        close.setTypeface(Typeface.DEFAULT_BOLD);
+        close.setPadding(dp(14), dp(8), dp(14), dp(8));
+        close.setBackground(rounded(0xCC1E2731, dp(16), 0, 0));
+        close.setClickable(true);
+        close.setOnClickListener(v -> closeViewer());
+        FrameLayout.LayoutParams closeLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        closeLp.gravity = Gravity.TOP | Gravity.END;
+        closeLp.setMargins(0, dp(14), dp(14), 0);
+        layer.addView(close, closeLp);
+
+        addView(layer, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        viewerLayer = layer;
+
+        int maxPx = Math.max(getResources().getDisplayMetrics().widthPixels,
+                getResources().getDisplayMetrics().heightPixels);
+        ImageLoader.get(getContext()).load(url, maxPx, new ImageLoader.Callback() {
+            @Override
+            public void onLoaded(Bitmap bitmap) {
+                if (viewerLayer != layer) return;
+                if (bitmap == null || bitmap.isRecycled()) {
+                    onFailed();
+                    return;
+                }
+                status.setVisibility(View.GONE);
+                iv.setImageBitmap(bitmap);
+            }
+
+            @Override
+            public void onFailed() {
+                if (viewerLayer != layer) return;
+                status.setText("Picture failed to load\n" + url);
+                status.setTextColor(C_FAILED);
+            }
+        });
+    }
+
+    private void closeViewer() {
+        if (viewerLayer != null) {
+            removeView(viewerLayer);
+            viewerLayer = null;
+        }
+    }
+
     private String attachmentLabel(Message m) {
         String what;
         if ("screen".equals(m.kind)) what = "Screen picture";
@@ -885,7 +1008,9 @@ public class ChatPanel extends FrameLayout {
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
             if (event.getAction() == KeyEvent.ACTION_UP) {
-                if (menuLayer != null) {
+                if (viewerLayer != null) {
+                    closeViewer();
+                } else if (menuLayer != null) {
                     closeLayer();
                 } else {
                     listener.onClose();

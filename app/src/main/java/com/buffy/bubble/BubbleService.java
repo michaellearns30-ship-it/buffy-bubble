@@ -69,6 +69,7 @@ public class BubbleService extends Service implements ChatEngine.Listener {
     private static final String KEY_OPACITY = "panel_opacity";
     private static final String KEY_SEEN_AT = "seen_buffy_at";
     private static final String KEY_DRAFT = "draft_text";
+    private static final String KEY_MARKS = "message_marks";
 
     private static volatile boolean running = false;
 
@@ -82,6 +83,7 @@ public class BubbleService extends Service implements ChatEngine.Listener {
     private SharedPreferences prefs;
     private ChatEngine engine;
     private final BubbleState uiState = new BubbleState();
+    private MessageMarks marks = new MessageMarks();
     private BubbleView bubbleView;
     private WindowManager.LayoutParams bubbleParams;
     private ChatPanel panel;
@@ -120,6 +122,7 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         engine.setListener(this);
         uiState.setSeenBuffyAt(prefs.getString(KEY_SEEN_AT, ""));
         uiState.setDraft(prefs.getString(KEY_DRAFT, ""));
+        marks = MessageMarks.fromJson(prefs.getString(KEY_MARKS, ""));
         // Pending messages from a stopped process are now loaded as failed. Clear the old list.
         if (!cachedPending.isEmpty()) {
             prefs.edit().putString(KEY_PENDING, "[]").apply();
@@ -264,6 +267,16 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         prefs.edit().putString(KEY_DRAFT, uiState.draft()).apply();
     }
 
+    private void persistMarks() {
+        prefs.edit().putString(KEY_MARKS, marks.toJson()).apply();
+    }
+
+    private void renderPanel(boolean scrollToBottom) {
+        if (panel == null || engine == null) return;
+        panel.render(engine.messages(), engine.failedKeys(), engine.pendingKeys(),
+                engine.progress(), scrollToBottom, marks);
+    }
+
     /** Opens the panel. When the bubble is docked as a tab, it slides out first. */
     private void openPanel() {
         if (panel != null) {
@@ -329,6 +342,27 @@ public class BubbleService extends Service implements ChatEngine.Listener {
             public void onOpacity(int percent) {
                 prefs.edit().putInt(KEY_OPACITY, BubbleState.clampOpacity(percent)).apply();
             }
+
+            @Override
+            public void onReact(Message message, String emoji) {
+                marks.react(message.key(), emoji);
+                persistMarks();
+                renderPanel(false);
+            }
+
+            @Override
+            public void onStar(Message message) {
+                marks.toggleStar(message.key());
+                persistMarks();
+                renderPanel(false);
+            }
+
+            @Override
+            public void onHide(Message message) {
+                marks.hide(message.key());
+                persistMarks();
+                renderPanel(false);
+            }
         };
 
         ChatPanel p = new ChatPanel(this, l, statusBarHeight(), opacity, uiState.draft());
@@ -343,7 +377,7 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                 | WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED;
         if (Build.VERSION.SDK_INT >= 30) {
-            // Keep the overlay full screen. The panel lifts its card itself from the IME inset.
+            // Keep the overlay full screen. The panel lifts its card itself from the insets.
             lp.setFitInsetsTypes(0);
         }
         try {
@@ -354,7 +388,7 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         panel = p;
         // Show the local cache at once, then refresh from the row in the background.
         panel.render(engine.messages(), engine.failedKeys(), engine.pendingKeys(),
-                engine.progress(), true);
+                engine.progress(), true, marks);
         panel.requestFocus();
         engine.poll();
         schedulePoll(POLL_OPEN_MS);
@@ -420,7 +454,7 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         if (panel != null) {
             uiState.markSeen(messages);
             persistSeen();
-            panel.render(messages, failedKeys, pendingKeys, progress, scrollToBottom);
+            panel.render(messages, failedKeys, pendingKeys, progress, scrollToBottom, marks);
         }
         updateBadge();
     }

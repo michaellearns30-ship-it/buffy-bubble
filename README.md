@@ -6,10 +6,13 @@ shared Supabase row, and Buffy's replies show up without a manual refresh. You c
 send pictures, videos and files: they upload to Supabase Storage and the row message holds
 the public link and the file facts. Pictures in messages show inside the chat: a picture
 link in Buffy's text, or Mike's own picture file, shows a thumbnail under the message.
-Tap it to open the picture full screen with zoom.
+Tap it to open the picture full screen with zoom. Screen share is shutter-only: one picture
+per tap on the Shutter button, no timer. Pictures and small videos shared with Buffy are
+kept in one `Buffy` folder on the phone, and files older than 30 days are deleted
+automatically.
 
 - Package: `com.buffy.bubble`
-- Version: `0.5.0` (versionCode 6)
+- Version: `0.6.0` (versionCode 7)
 - Min Android: 8.0 (API 26). Built and tested against Android 15 (API 35).
 - Cost: none. No paid services, no AI model or API key inside the app.
 
@@ -77,9 +80,10 @@ Tap it to open the picture full screen with zoom.
    - **Video** - records a short clip (up to 15 seconds) and sends it straight. The clip
      goes to the app cache only; it is not saved to Photos or the gallery.
    - **Screen** - asks Android for screen capture (fresh Allow prompt every time), then
-     sends a still picture every 3, 4 or 5 seconds. A small preview window shows "Buffy is
-     not watching live", the interval (tap to change) and a Stop button. Only the first
-     still of a session sends the ntfy ping; the rest only add messages to the row.
+     shows a small bar with "Sharing screen · Buffy is not watching live", a **Shutter**
+     button and a **Stop** button. There is no timer: each tap on **Shutter** takes exactly
+     one picture from the shared screen and sends it. Only the first picture of a session
+     sends the ntfy ping; the rest only add messages to the row.
    - **Drive** - opens the same system file picker. On the phone the picker lists Drive as
      a source. There is no Google sign-in or Google Cloud setup inside the app; a full
      Drive API flow is left for a later pass.
@@ -148,20 +152,41 @@ Tap it to open the picture full screen with zoom.
       closes the viewer, not the panel.
     - A Buffy reply with a picture lights the red dot on the bubble like any other reply.
     - The app only reads the row. The row format is not changed.
-12. **Quick Settings tile** - "Buffy Bubble" tile opens the chat panel (or the setup screen
+12. **Buffy folder on the phone** - one folder for pictures and small videos shared with
+    Buffy:
+    - Path: `/storage/emulated/0/Pictures/Buffy` (shown on the setup screen). Android 11+
+      (API 30+) lets an app create, read and delete its own files in the public Pictures
+      folder with the File API and no storage permission, so Android 14 and 15 need no
+      extra permission. If the public folder cannot be created (for example Android 8-9
+      without the storage permission), the app falls back to its own external Pictures
+      folder (`Android/data/com.buffy.bubble/files/Pictures/Buffy`), which is still
+      visible in Files.
+    - Saved there: pictures Mike sends (Attach, Camera, Video, Shot, screen Shutter
+      pictures) as `mike-<time>-<name>`, and pictures Buffy sends that the app downloads
+      to show as `buffy-<time>-<hash>.<ext>`.
+    - The app cache keeps its copy for upload and retry. The Buffy folder copy is the
+      lasting one.
+    - 30 day clean-up: on app start and after each new save, files older than 30 days are
+      deleted oldest first until every file left is 30 days old or newer. Files under 30
+      days old are never deleted. The setup screen shows the folder path and this rule.
+13. **Quick Settings tile** - "Buffy Bubble" tile opens the chat panel (or the setup screen
     if the permission is off). Add it from the Quick Settings edit screen.
 
 ## Project layout
 
 ```
 app/src/main/java/com/buffy/bubble/
-  MainActivity.java         setup screen: permission explanation and on/off buttons
+  MainActivity.java         setup screen: permission explanation, on/off buttons, Buffy folder line
   BubbleService.java        foreground service, overlay windows, polling loop, cache, send actions
   BubbleView.java           the draggable chat head: side tab, slide out/in, red dot (custom view)
   BubbleState.java          pure state: opacity clamp, unread dot, draft on minimize vs close
   MessageMarks.java         local stars, reactions, hidden messages, time and delivery text
   ImageLinks.java           finds picture links (.jpg/.jpeg/.png/.webp/.gif) in message text
-  ImageLoader.java          downloads pictures, memory and disk cache in the app cache
+  ImageLoader.java          downloads pictures, memory and disk cache in the app cache,
+                            saves a lasting copy in the Buffy folder
+  Shutter.java              shutter rule: one picture per tap, no timer (pure Java, tested)
+  BuffyFolder.java          Buffy folder names, copy and 30 day clean-up (pure Java, tested)
+  BuffyStore.java           finds Pictures/Buffy on the phone and runs the clean-up
   ZoomImageView.java        full screen picture view with pinch and double-tap zoom
   ChatPanel.java            the dark chat panel with toolbar, opacity slider, keyboard lift,
                             picture blocks and the full screen picture viewer
@@ -175,7 +200,7 @@ app/src/main/java/com/buffy/bubble/
   Message.java              one message, with optional file fields
   PickerActivity.java       invisible activity: system picker, camera, video, screen prompt
   OutboxProvider.java       serves app-cache capture files to the camera via content://
-  ScreenShareService.java   mediaProjection foreground service: still screen pictures on a timer
+  ScreenShareService.java   mediaProjection foreground service: shutter-only screen pictures
 app/src/test/java/com/buffy/bubble/
   ChatStoreTest.java        ordering, de-dupe, row format, attachment fields, sizes
   ChatEngineTest.java       send, read-back, uploads, progress, retry, ntfy, poll (fake server)
@@ -184,6 +209,8 @@ app/src/test/java/com/buffy/bubble/
   BubbleStateTest.java      opacity clamp, unread dot state, minimize vs close draft
   MessageMarksTest.java     reactions, stars, hidden filter, JSON round trip, info text
   ImageLinksTest.java       picture link detection for .jpg/.jpeg/.png/.webp/.gif, other links ignored
+  ShutterTest.java          one picture per tap, no picture without a tap (no timer)
+  BuffyFolderTest.java      30 day clean-up oldest first, newer files kept, copy and names
   LiveSupabaseCheck.java    manual live check (run by hand, not part of gradle test)
 keystore/buffy-bubble.jks release signing key (self-signed, sideload only)
 release/                    signed APK checksums for released versions
@@ -215,7 +242,7 @@ Unit tests run on the normal JVM with JUnit 4:
 gradle testDebugUnitTest
 ```
 
-97 tests cover: message ordering, de-dupe, row JSON format, attachment fields, cache
+115 tests cover: message ordering, de-dupe, row JSON format, attachment fields, cache
 round trip, Sending -> Delivered only after row read-back, Failed on save failure or
 missing from the row, retry, ntfy after confirmed delivery, polling for Buffy replies,
 keyboard lift math, file size formatting and limits, Storage upload request and public
@@ -229,7 +256,10 @@ minimize (keeps draft) vs close (drops draft), navigation bar and cutout inset l
 round trip, time and delivery text), picture link detection (the five picture extensions,
 case, query strings, links inside a sentence, surrounding punctuation, non-picture and
 non-http links ignored, first picture wins, attachment link or text link), and the red dot
-for a Buffy reply with a picture link.
+for a Buffy reply with a picture link, the shutter rule (one picture per tap, no picture
+without a tap, pending taps dropped on stop), and the Buffy folder (30 day clean-up
+deletes old files oldest first, keeps files 30 days old or newer, ignores subfolders,
+copy with unique names, clean-up after each save, file names).
 
 The live row check is manual and uses the real network. It needs only the four pure-Java
 classes plus the `org.json` jar (the Gradle cache has it after a test run):
@@ -270,6 +300,11 @@ publishable key cannot delete rows, so that self-test row stays in the table.
   loading box, a failed picture showing "Picture failed to load" with the link, Mike's own
   picture thumbnail, the full screen viewer, pinch and double-tap zoom, and Back closing
   the viewer only.
+- Screen share on the phone: the Shutter bar, one picture per tap, no automatic pictures,
+  the Stop button, and the system Allow prompt.
+- The Buffy folder on the phone: `/storage/emulated/0/Pictures/Buffy` visible in the Files
+  app, copies of Mike's and Buffy's pictures, the 30 day clean-up, and the storage line on
+  the setup screen.
 
 ## Install on a OnePlus 12 (ColorOS / OxygenOS)
 

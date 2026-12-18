@@ -9,6 +9,11 @@
         <item name="android:windowLightStatusBar">false</item>
     </style>
 
+    <style name="PickerTheme" parent="@android:style/Theme.Translucent.NoTitleBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+
     <style name="PillButton">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">52dp</item>

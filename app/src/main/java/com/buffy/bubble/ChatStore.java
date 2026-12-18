@@ -14,7 +14,21 @@ import java.util.Map;
 
 /** Pure Java helpers for the shared row format and message ordering. No Android imports. */
 public final class ChatStore {
+    /** Supabase Storage free tier limits, shown in the app. */
+    public static final long MAX_FILE_BYTES = 50L * 1024L * 1024L;
+    public static final long FREE_STORAGE_BYTES = 1024L * 1024L * 1024L;
+
     private ChatStore() {
+    }
+
+    /** Short file size for labels, for example "120 KB" or "1.5 MB". */
+    public static String prettySize(long bytes) {
+        if (bytes < 1024L) return bytes + " B";
+        double kb = bytes / 1024.0;
+        if (kb < 1024.0) return Math.round(kb) + " KB";
+        double mb = kb / 1024.0;
+        if (mb < 1024.0) return String.format(java.util.Locale.US, "%.1f MB", mb);
+        return String.format(java.util.Locale.US, "%.1f GB", mb / 1024.0);
     }
 
     /** Current time as an ISO-8601 UTC string, for example 2026-12-18T04:05:12.345Z. */

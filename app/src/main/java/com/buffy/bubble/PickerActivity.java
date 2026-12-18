@@ -30,6 +30,7 @@ public class PickerActivity extends Activity {
     private static final int REQ_CAMERA = 102;
     private static final int REQ_VIDEO = 103;
     private static final int REQ_SCREEN = 104;
+    private static final int REQ_SHOT = 105;
     private static final int MAX_VIDEO_SECONDS = 15;
 
     private String mode;
@@ -62,11 +63,12 @@ public class PickerActivity extends Activity {
 
     private void launch() {
         try {
-            if ("screen".equals(mode)) {
+            if ("screen".equals(mode) || "shot".equals(mode)) {
                 MediaProjectionManager mpm =
                         (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
                 // A fresh system prompt every time. Android 14+ requires consent for each session.
-                startActivityForResult(mpm.createScreenCaptureIntent(), REQ_SCREEN);
+                startActivityForResult(mpm.createScreenCaptureIntent(),
+                        "shot".equals(mode) ? REQ_SHOT : REQ_SCREEN);
                 return;
             }
             if ("camera".equals(mode)) {
@@ -110,6 +112,29 @@ public class PickerActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_SHOT) {
+            if (resultCode == RESULT_OK && data != null) {
+                Intent svc = new Intent(this, ScreenShareService.class)
+                        .setAction(ScreenShareService.ACTION_SHOT)
+                        .putExtra(ScreenShareService.EXTRA_RESULT_CODE, resultCode)
+                        .putExtra(ScreenShareService.EXTRA_RESULT_DATA, data);
+                try {
+                    startForegroundService(svc);
+                } catch (Exception e) {
+                    startService(svc);
+                }
+            } else {
+                // The bubble is hidden during this flow. Tell the service to bring it back.
+                Intent back = new Intent(this, BubbleService.class)
+                        .setAction(BubbleService.ACTION_SHOT_CANCEL);
+                try {
+                    startService(back);
+                } catch (Exception ignored) {
+                }
+            }
+            finish();
+            return;
+        }
         if (requestCode == REQ_SCREEN) {
             if (resultCode == RESULT_OK && data != null) {
                 Intent svc = new Intent(this, ScreenShareService.class)

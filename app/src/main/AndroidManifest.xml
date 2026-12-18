@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
     <application
         android:allowBackup="false"
@@ -25,6 +26,12 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".PickerActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:theme="@style/PickerTheme" />
+
         <service
             android:name=".BubbleService"
             android:exported="false"
@@ -34,6 +41,12 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Floating chat bubble that stays over other apps" />
         </service>
+
+        <service
+            android:name=".ScreenShareService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection"
+            android:stopWithTask="false" />
 
         <service
             android:name=".BubbleTileService"
@@ -48,6 +61,12 @@
                 android:name="android.service.quicksettings.ACTIVE_TILE"
                 android:value="false" />
         </service>
+
+        <provider
+            android:name=".OutboxProvider"
+            android:authorities="com.buffy.bubble.outbox"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 
 </manifest>

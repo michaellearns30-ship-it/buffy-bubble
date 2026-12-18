@@ -18,11 +18,14 @@ import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.Toast;
 
 import org.json.JSONArray;
 
+import java.io.File;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -35,6 +38,14 @@ public class BubbleService extends Service implements ChatEngine.Listener {
     public static final String ACTION_START = "com.buffy.bubble.action.START";
     public static final String ACTION_OPEN_PANEL = "com.buffy.bubble.action.OPEN";
     public static final String ACTION_STOP = "com.buffy.bubble.action.STOP";
+    public static final String ACTION_SEND_ATTACHMENT = "com.buffy.bubble.action.SEND_ATTACHMENT";
+    public static final String ACTION_SEND_SCREEN_STILL = "com.buffy.bubble.action.SEND_SCREEN_STILL";
+    public static final String EXTRA_PATH = "path";
+    public static final String EXTRA_NAME = "name";
+    public static final String EXTRA_MIME = "mime";
+    public static final String EXTRA_KIND = "kind";
+    public static final String EXTRA_CAPTION = "caption";
+    public static final String EXTRA_NOTIFY = "notify";
 
     private static final String CHANNEL_ID = "bubble";
     private static final int NOTIF_ID = 1;
@@ -84,7 +95,7 @@ public class BubbleService extends Service implements ChatEngine.Listener {
 
         startAsForeground();
 
-        engine = new ChatEngine(new SupabaseClient(), new NtfyClient(), io, main::post);
+        engine = new ChatEngine(new SupabaseClient(), new NtfyClient(), new StorageClient(), io, main::post);
         Set<String> cachedFailed = loadKeys(KEY_FAILED);
         Set<String> cachedPending = loadKeys(KEY_PENDING);
         engine.loadCached(ChatStore.parseMessagesJson(prefs.getString(KEY_MESSAGES, "[]")),
@@ -116,8 +127,14 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         if (bubbleView == null) {
             addBubble();
         }
-        if (intent != null && ACTION_OPEN_PANEL.equals(intent.getAction())) {
-            openPanel();
+        if (intent != null) {
+            String action = intent.getAction();
+            if (ACTION_SEND_ATTACHMENT.equals(action) || ACTION_SEND_SCREEN_STILL.equals(action)) {
+                handleAttachment(action, intent);
+            }
+            if (ACTION_OPEN_PANEL.equals(action)) {
+                openPanel();
+            }
         }
         return START_STICKY;
     }
@@ -226,6 +243,11 @@ public class BubbleService extends Service implements ChatEngine.Listener {
             public void onClose() {
                 closePanel();
             }
+
+            @Override
+            public void onAction(String action, String caption) {
+                openAction(action, caption);
+            }
         };
 
         ChatPanel p = new ChatPanel(this, l, statusBarHeight());
@@ -250,7 +272,8 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         }
         panel = p;
         // Show the local cache at once, then refresh from the row in the background.
-        panel.render(engine.messages(), engine.failedKeys(), engine.pendingKeys(), true);
+        panel.render(engine.messages(), engine.failedKeys(), engine.pendingKeys(),
+                engine.progress(), true);
         panel.requestFocus();
         engine.poll();
         schedulePoll(POLL_OPEN_MS);
@@ -282,14 +305,50 @@ public class BubbleService extends Service implements ChatEngine.Listener {
 
     @Override
     public void onChanged(List<Message> messages, Set<String> failedKeys, Set<String> pendingKeys,
-                          boolean scrollToBottom) {
+                          Map<String, Integer> progress, boolean scrollToBottom) {
         prefs.edit()
                 .putString(KEY_MESSAGES, ChatStore.messagesJson(messages))
                 .putString(KEY_FAILED, new JSONArray(failedKeys).toString())
                 .putString(KEY_PENDING, new JSONArray(pendingKeys).toString())
                 .apply();
         if (panel != null) {
-            panel.render(messages, failedKeys, pendingKeys, scrollToBottom);
+            panel.render(messages, failedKeys, pendingKeys, progress, scrollToBottom);
+        }
+    }
+
+    private void handleAttachment(String action, Intent intent) {
+        String path = intent.getStringExtra(EXTRA_PATH);
+        if (path == null) return;
+        File file = new File(path);
+        String name = intent.getStringExtra(EXTRA_NAME);
+        if (name == null || name.isEmpty()) name = file.getName();
+        String mime = intent.getStringExtra(EXTRA_MIME);
+        if (mime == null || mime.isEmpty()) mime = ChatEngine.guessMime(name);
+        String kind = intent.getStringExtra(EXTRA_KIND);
+        if (kind == null || kind.isEmpty()) {
+            kind = ACTION_SEND_SCREEN_STILL.equals(action) ? "screen" : "file";
+        }
+        if (ACTION_SEND_SCREEN_STILL.equals(action)) mime = "image/jpeg";
+        String caption = intent.getStringExtra(EXTRA_CAPTION);
+        boolean notify = intent.getBooleanExtra(EXTRA_NOTIFY, true);
+        boolean ok = engine.sendAttachment(file, kind, mime, name, caption, notify);
+        if (!ok) {
+            file.delete();
+            Toast.makeText(this, "File is too big. Limit is 50 MB per file.", Toast.LENGTH_LONG).show();
+        } else if (panel != null) {
+            panel.clearInput();
+        }
+    }
+
+    private void openAction(String action, String caption) {
+        Intent i = new Intent(this, PickerActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+                .putExtra(PickerActivity.EXTRA_MODE, action)
+                .putExtra(PickerActivity.EXTRA_CAPTION, caption);
+        try {
+            startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not open that action.", Toast.LENGTH_SHORT).show();
         }
     }
 

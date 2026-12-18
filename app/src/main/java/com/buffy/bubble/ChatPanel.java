@@ -2,6 +2,7 @@ package com.buffy.bubble;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -17,8 +18,10 @@ import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -33,10 +36,19 @@ public class ChatPanel extends FrameLayout {
 
         void onRetry(Message message);
 
+        /** Close: hide the panel to the side tab and drop the unsent text. */
         void onClose();
 
-        /** action is "pick", "camera", "video", "screen" or "drive". caption is the text box text. */
+        /** Minimize: hide the panel to the side tab and keep the unsent text. */
+        void onMinimize(String draft);
+
+        /** Home or Recents took window focus: hide the panel to the side tab, keep the draft. */
+        void onFocusLost();
+
+        /** action is "pick", "camera", "video", "screen", "drive" or "shot". caption is the text box text. */
         void onAction(String action, String caption);
+
+        void onOpacity(int percent);
     }
 
     private static final int C_MIKE = 0xFF2563EB;
@@ -60,13 +72,21 @@ public class ChatPanel extends FrameLayout {
     private final FrameLayout.LayoutParams cardLp;
     private final int baseBottomMargin;
     private final int topInsetPx;
+    private final List<TextView> chips = new ArrayList<>();
+    private LinearLayout opacityRow;
+    private TextView opacityLabel;
+    private SeekBar opacitySeek;
+    private int opacity;
+    private boolean everFocused;
 
-    public ChatPanel(Context context, Listener listener, int statusBarHeightPx) {
+    public ChatPanel(Context context, Listener listener, int statusBarHeightPx, int opacityPercent,
+                     String draft) {
         super(context);
         this.listener = listener;
         this.density = context.getResources().getDisplayMetrics().density;
         this.topInsetPx = statusBarHeightPx + dp(34);
         this.baseBottomMargin = dp(10);
+        this.opacity = BubbleState.clampOpacity(opacityPercent);
 
         setBackgroundColor(0x88000000);
         setFocusableInTouchMode(true);
@@ -78,50 +98,50 @@ public class ChatPanel extends FrameLayout {
         // Consume taps on the card so they do not reach the dim backdrop.
         card.setOnClickListener(v -> {
         });
-        card.setBackground(rounded(C_PANEL, dp(22), C_STROKE, 1));
+        card.setBackground(cardBackground());
         card.setClipToOutline(true);
 
-        // Header
+        // Header: title, then Screenshot, Minimize and Close.
         LinearLayout header = new LinearLayout(context);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(18), dp(12), dp(8), dp(8));
+        header.setPadding(dp(16), dp(10), dp(6), dp(6));
 
+        LinearLayout titleBox = new LinearLayout(context);
+        titleBox.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(context);
         title.setText("Buffy");
         title.setTextColor(C_TEXT);
         title.setTextSize(18);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        header.addView(title);
-
-        View dot = new View(context);
-        GradientDrawable dotBg = new GradientDrawable();
-        dotBg.setShape(GradientDrawable.OVAL);
-        dotBg.setColor(C_ONLINE);
-        dot.setBackground(dotBg);
-        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(8), dp(8));
-        dotLp.leftMargin = dp(10);
-        header.addView(dot, dotLp);
-
+        shadow(title);
+        titleBox.addView(title);
         TextView sub = new TextView(context);
         sub.setText("Delivered = in the vault");
         sub.setTextColor(C_MUTED);
-        sub.setTextSize(12);
-        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        subLp.leftMargin = dp(6);
-        header.addView(sub, subLp);
+        sub.setTextSize(10);
+        sub.setMaxLines(1);
+        shadow(sub);
+        titleBox.addView(sub);
+        header.addView(titleBox);
 
         View spacer = new View(context);
         header.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
-        TextView close = new TextView(context);
-        close.setText("\u2715");
+        TextView shot = headerButton("Shot", 12);
+        shot.setContentDescription("Screenshot");
+        shot.setTextColor(C_LINK);
+        shot.setOnClickListener(v -> listener.onAction("shot", captionText()));
+        header.addView(shot);
+
+        TextView minimize = headerButton("\u2013", 20);
+        minimize.setContentDescription("Minimize");
+        minimize.setOnClickListener(v -> listener.onMinimize(inputText()));
+        header.addView(minimize);
+
+        TextView close = headerButton("\u2715", 18);
+        close.setContentDescription("Close");
         close.setTextColor(C_MUTED);
-        close.setTextSize(20);
-        close.setGravity(Gravity.CENTER);
-        close.setPadding(dp(14), dp(6), dp(14), dp(6));
-        close.setClickable(true);
         close.setOnClickListener(v -> listener.onClose());
         header.addView(close);
 
@@ -147,8 +167,51 @@ public class ChatPanel extends FrameLayout {
         note.setTextColor(C_MUTED);
         note.setTextSize(10);
         note.setPadding(dp(14), dp(2), dp(14), dp(2));
+        shadow(note);
         card.addView(note, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // Opacity slider row (shown by the Opacity chip).
+        opacityRow = new LinearLayout(context);
+        opacityRow.setOrientation(LinearLayout.HORIZONTAL);
+        opacityRow.setGravity(Gravity.CENTER_VERTICAL);
+        opacityRow.setPadding(dp(14), 0, dp(10), dp(2));
+        opacityLabel = new TextView(context);
+        opacityLabel.setTextColor(C_TEXT);
+        opacityLabel.setTextSize(11);
+        shadow(opacityLabel);
+        opacityLabel.setMinWidth(dp(92));
+        opacityRow.addView(opacityLabel);
+        opacitySeek = new SeekBar(context);
+        opacitySeek.setMax(BubbleState.MAX_OPACITY - BubbleState.MIN_OPACITY);
+        opacitySeek.setProgress(BubbleState.clampOpacity(opacity) - BubbleState.MIN_OPACITY);
+        opacitySeek.setProgressTintList(ColorStateList.valueOf(0xFF4F8EF7));
+        opacitySeek.setThumbTintList(ColorStateList.valueOf(0xFF4F8EF7));
+        opacitySeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                int pct = BubbleState.clampOpacity(BubbleState.MIN_OPACITY + progress);
+                if (pct == opacity) {
+                    opacityLabel.setText("Opacity: " + pct + "%");
+                    return;
+                }
+                applyOpacity(pct);
+                if (fromUser) listener.onOpacity(pct);
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+            }
+        });
+        opacityRow.addView(opacitySeek, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        opacityRow.setVisibility(View.GONE);
+        card.addView(opacityRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        opacityLabel.setText("Opacity: " + opacity + "%");
 
         // Toolbar row
         HorizontalScrollView bar = new HorizontalScrollView(context);
@@ -161,6 +224,10 @@ public class ChatPanel extends FrameLayout {
         tools.addView(chip("Video", "video"));
         tools.addView(chip("Screen", "screen"));
         tools.addView(chip("Drive", "drive"));
+        TextView opacityChip = chip("Opacity", null);
+        opacityChip.setOnClickListener(v -> opacityRow.setVisibility(
+                opacityRow.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+        tools.addView(opacityChip);
         bar.addView(tools, new HorizontalScrollView.LayoutParams(
                 HorizontalScrollView.LayoutParams.WRAP_CONTENT, HorizontalScrollView.LayoutParams.WRAP_CONTENT));
         card.addView(bar, new LinearLayout.LayoutParams(
@@ -177,7 +244,7 @@ public class ChatPanel extends FrameLayout {
         input.setHintTextColor(C_MUTED);
         input.setTextColor(C_TEXT);
         input.setTextSize(15);
-        input.setBackground(rounded(C_INPUT, dp(20), 0, 0));
+        input.setBackground(rounded(solidColor(C_INPUT), dp(20), 0, 0));
         input.setPadding(dp(14), dp(10), dp(14), dp(10));
         input.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
@@ -197,6 +264,10 @@ public class ChatPanel extends FrameLayout {
             }
             return false;
         });
+        if (draft != null && !draft.isEmpty()) {
+            input.setText(draft);
+            input.setSelection(draft.length());
+        }
         inputRow.addView(input, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView send = new TextView(context);
@@ -205,7 +276,7 @@ public class ChatPanel extends FrameLayout {
         send.setTextSize(15);
         send.setTypeface(Typeface.DEFAULT_BOLD);
         send.setGravity(Gravity.CENTER);
-        send.setBackground(rounded(C_MIKE, dp(20), 0, 0));
+        send.setBackground(rounded(solidColor(C_MIKE), dp(20), 0, 0));
         send.setPadding(dp(18), dp(10), dp(18), dp(10));
         send.setClickable(true);
         send.setOnClickListener(v -> submit());
@@ -223,6 +294,55 @@ public class ChatPanel extends FrameLayout {
         addView(card, cardLp);
     }
 
+    private GradientDrawable cardBackground() {
+        return rounded(cardColor(), dp(22), solidColor(C_STROKE), 1);
+    }
+
+    private GradientDrawable rounded(int argb, float radius, int strokeArgb, int strokeDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(argb);
+        g.setCornerRadius(radius);
+        if (strokeDp > 0) {
+            g.setStroke(dp(strokeDp), strokeArgb);
+        }
+        return g;
+    }
+
+    private GradientDrawable roundedRadii(int argb, float[] radii) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(argb);
+        g.setCornerRadii(radii);
+        return g;
+    }
+
+    private int cardColor() {
+        return withAlpha(C_PANEL, BubbleState.cardAlpha(opacity));
+    }
+
+    private int solidColor(int rgb) {
+        return withAlpha(rgb, BubbleState.solidAlpha(opacity));
+    }
+
+    private static int withAlpha(int rgb, int alpha) {
+        return (rgb & 0x00FFFFFF) | (alpha << 24);
+    }
+
+    private void shadow(TextView tv) {
+        tv.setShadowLayer(Math.max(1f, dp(3)), 0, dp(1), 0xCC000000);
+    }
+
+    private TextView headerButton(String label, int sizeSp) {
+        TextView tv = new TextView(getContext());
+        tv.setText(label);
+        tv.setTextColor(C_TEXT);
+        tv.setTextSize(sizeSp);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(10), dp(8), dp(10), dp(8));
+        tv.setClickable(true);
+        shadow(tv);
+        return tv;
+    }
+
     private TextView chip(String label, String action) {
         TextView tv = new TextView(getContext());
         tv.setText(label);
@@ -230,18 +350,50 @@ public class ChatPanel extends FrameLayout {
         tv.setTextSize(12);
         tv.setGravity(Gravity.CENTER);
         tv.setPadding(dp(11), dp(6), dp(11), dp(6));
-        tv.setBackground(rounded(C_INPUT, dp(14), C_STROKE, 1));
+        tv.setBackground(rounded(solidColor(C_INPUT), dp(14), solidColor(C_STROKE), 1));
         tv.setClickable(true);
-        tv.setOnClickListener(v -> listener.onAction(action, captionText()));
+        if (action != null) {
+            tv.setOnClickListener(v -> listener.onAction(action, captionText()));
+        }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.rightMargin = dp(6);
         tv.setLayoutParams(lp);
+        chips.add(tv);
         return tv;
+    }
+
+    /** Applies the panel opacity live. percent is clamped to 40..100. */
+    public void applyOpacity(int percent) {
+        opacity = BubbleState.clampOpacity(percent);
+        card.setBackground(cardBackground());
+        for (TextView tv : chips) {
+            tv.setBackground(rounded(solidColor(C_INPUT), dp(14), solidColor(C_STROKE), 1));
+        }
+        if (input != null) {
+            input.setBackground(rounded(solidColor(C_INPUT), dp(20), 0, 0));
+        }
+        if (opacityLabel != null) {
+            opacityLabel.setText("Opacity: " + opacity + "%");
+        }
+        if (opacitySeek != null) {
+            int want = opacity - BubbleState.MIN_OPACITY;
+            if (opacitySeek.getProgress() != want) opacitySeek.setProgress(want);
+        }
+        invalidate();
+    }
+
+    public int opacity() {
+        return opacity;
     }
 
     private String captionText() {
         return input == null ? "" : input.getText().toString().trim();
+    }
+
+    /** Raw text in the text box, kept as a draft when the panel is minimized. */
+    public String inputText() {
+        return input == null ? "" : input.getText().toString();
     }
 
     public void clearInput() {
@@ -296,6 +448,7 @@ public class ChatPanel extends FrameLayout {
             hint.setTextColor(C_MUTED);
             hint.setTextSize(14);
             hint.setGravity(Gravity.CENTER);
+            shadow(hint);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             lp.topMargin = dp(28);
@@ -325,7 +478,7 @@ public class ChatPanel extends FrameLayout {
                 float[] radii = mine
                         ? new float[]{big, big, big, big, small, small, big, big}
                         : new float[]{big, big, big, big, big, big, small, small};
-                bubble.setBackground(roundedRadii(mine ? C_MIKE : C_BUFFY, radii));
+                bubble.setBackground(roundedRadii(mine ? solidColor(C_MIKE) : solidColor(C_BUFFY), radii));
                 wrap.addView(bubble, new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -336,6 +489,7 @@ public class ChatPanel extends FrameLayout {
                     file.setTextSize(11);
                     file.setPadding(dp(4), dp(3), dp(4), 0);
                     file.setClickable(true);
+                    shadow(file);
                     file.setOnClickListener(v -> openUrl(m.url));
                     wrap.addView(file, new LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -347,6 +501,7 @@ public class ChatPanel extends FrameLayout {
                     TextView status = new TextView(getContext());
                     status.setTextSize(11);
                     status.setPadding(dp(4), dp(3), dp(4), 0);
+                    shadow(status);
                     if (failed) {
                         status.setText("Failed \u00b7 Tap to retry");
                         status.setTextColor(C_FAILED);
@@ -359,7 +514,7 @@ public class ChatPanel extends FrameLayout {
                         } else {
                             status.setText("Sending\u2026");
                         }
-                        status.setTextColor(C_MUTED);
+                        status.setTextColor(C_TEXT);
                     } else {
                         status.setText("Delivered");
                         status.setTextColor(C_DELIVERED);
@@ -421,6 +576,20 @@ public class ChatPanel extends FrameLayout {
         requestApplyInsets();
     }
 
+    /**
+     * Home or Recents takes window focus away from the fully visible panel. The first focus
+     * loss after the panel had focus hides it to the side tab (same as Minimize).
+     */
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            everFocused = true;
+        } else if (everFocused) {
+            listener.onFocusLost();
+        }
+    }
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
@@ -430,23 +599,6 @@ public class ChatPanel extends FrameLayout {
             return true;
         }
         return super.dispatchKeyEvent(event);
-    }
-
-    private GradientDrawable rounded(int color, float radius, int strokeColor, int strokeDp) {
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(color);
-        g.setCornerRadius(radius);
-        if (strokeDp > 0) {
-            g.setStroke(dp(strokeDp), strokeColor);
-        }
-        return g;
-    }
-
-    private GradientDrawable roundedRadii(int color, float[] radii) {
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(color);
-        g.setCornerRadii(radii);
-        return g;
     }
 
     private int dp(float v) {

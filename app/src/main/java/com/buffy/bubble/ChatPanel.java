@@ -1,0 +1,311 @@
+package com.buffy.bubble;
+
+import android.content.Context;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.inputmethod.EditorInfo;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import java.util.List;
+import java.util.Set;
+
+/**
+ * The compact dark chat panel drawn as a focusable overlay window.
+ * Shows cached messages immediately; the service refreshes the data.
+ */
+public class ChatPanel extends FrameLayout {
+    public interface Listener {
+        void onSend(String text);
+
+        void onRetry(Message message);
+
+        void onClose();
+    }
+
+    private static final int C_MIKE = 0xFF2563EB;
+    private static final int C_BUFFY = 0xFF232C36;
+    private static final int C_TEXT = 0xFFF1F5F9;
+    private static final int C_MUTED = 0xFF93A3B5;
+    private static final int C_FAILED = 0xFFFCA5A5;
+    private static final int C_PANEL = 0xFF151B22;
+    private static final int C_INPUT = 0xFF1E2731;
+    private static final int C_STROKE = 0xFF2A3542;
+    private static final int C_ONLINE = 0xFF4ADE80;
+
+    private final Listener listener;
+    private final float density;
+    private final ScrollView scroll;
+    private final LinearLayout list;
+    private final EditText input;
+
+    public ChatPanel(Context context, Listener listener, int statusBarHeightPx) {
+        super(context);
+        this.listener = listener;
+        this.density = context.getResources().getDisplayMetrics().density;
+
+        setBackgroundColor(0x88000000);
+        setFocusableInTouchMode(true);
+        setOnClickListener(v -> listener.onClose());
+
+        LinearLayout card = new LinearLayout(context);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setClickable(true);
+        // Consume taps on the card so they do not reach the dim backdrop.
+        card.setOnClickListener(v -> {
+        });
+        card.setBackground(rounded(C_PANEL, dp(22), C_STROKE, 1));
+        card.setClipToOutline(true);
+
+        // Header
+        LinearLayout header = new LinearLayout(context);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(18), dp(12), dp(8), dp(8));
+
+        TextView title = new TextView(context);
+        title.setText("Buffy");
+        title.setTextColor(C_TEXT);
+        title.setTextSize(18);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        header.addView(title);
+
+        View dot = new View(context);
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setShape(GradientDrawable.OVAL);
+        dotBg.setColor(C_ONLINE);
+        dot.setBackground(dotBg);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(8), dp(8));
+        dotLp.leftMargin = dp(10);
+        header.addView(dot, dotLp);
+
+        TextView sub = new TextView(context);
+        sub.setText("Chat");
+        sub.setTextColor(C_MUTED);
+        sub.setTextSize(13);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        subLp.leftMargin = dp(6);
+        header.addView(sub, subLp);
+
+        View spacer = new View(context);
+        header.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView close = new TextView(context);
+        close.setText("\u2715");
+        close.setTextColor(C_MUTED);
+        close.setTextSize(20);
+        close.setGravity(Gravity.CENTER);
+        close.setPadding(dp(14), dp(6), dp(14), dp(6));
+        close.setClickable(true);
+        close.setOnClickListener(v -> listener.onClose());
+        header.addView(close);
+
+        card.addView(header, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // Message list
+        scroll = new ScrollView(context);
+        scroll.setFillViewport(true);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setClipToPadding(false);
+        scroll.setPadding(dp(10), dp(4), dp(10), dp(8));
+        list = new LinearLayout(context);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+        card.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // Input row
+        LinearLayout inputRow = new LinearLayout(context);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        inputRow.setPadding(dp(10), dp(8), dp(10), dp(10));
+
+        input = new EditText(context);
+        input.setHint("Message Buffy");
+        input.setHintTextColor(C_MUTED);
+        input.setTextColor(C_TEXT);
+        input.setTextSize(15);
+        input.setBackground(rounded(C_INPUT, dp(20), 0, 0));
+        input.setPadding(dp(14), dp(10), dp(14), dp(10));
+        input.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        input.setImeOptions(EditorInfo.IME_ACTION_SEND);
+        input.setMaxLines(4);
+        input.setMinHeight(dp(44));
+        input.setHorizontallyScrolling(false);
+        input.setOnEditorActionListener((v, actionId, event) -> {
+            boolean enter = event != null
+                    && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                    && event.getAction() == KeyEvent.ACTION_DOWN
+                    && !event.isShiftPressed();
+            if (actionId == EditorInfo.IME_ACTION_SEND || enter) {
+                submit();
+                return true;
+            }
+            return false;
+        });
+        inputRow.addView(input, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView send = new TextView(context);
+        send.setText("Send");
+        send.setTextColor(0xFFFFFFFF);
+        send.setTextSize(15);
+        send.setTypeface(Typeface.DEFAULT_BOLD);
+        send.setGravity(Gravity.CENTER);
+        send.setBackground(rounded(C_MIKE, dp(20), 0, 0));
+        send.setPadding(dp(18), dp(10), dp(18), dp(10));
+        send.setClickable(true);
+        send.setOnClickListener(v -> submit());
+        LinearLayout.LayoutParams sendLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        sendLp.leftMargin = dp(8);
+        inputRow.addView(send, sendLp);
+
+        card.addView(inputRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+        cardLp.setMargins(dp(8), statusBarHeightPx + dp(34), dp(8), dp(10));
+        addView(card, cardLp);
+    }
+
+    private void submit() {
+        String text = input.getText().toString().trim();
+        if (text.isEmpty()) return;
+        input.setText("");
+        listener.onSend(text);
+    }
+
+    /** Rebuilds the bubbles. Runs on the UI thread. */
+    public void render(List<Message> messages, Set<String> failedKeys, boolean scrollToBottom) {
+        boolean stick = scrollToBottom || isNearBottom();
+        list.removeAllViews();
+
+        if (messages == null || messages.isEmpty()) {
+            TextView hint = new TextView(getContext());
+            hint.setText("No messages yet. Say hi to Buffy.");
+            hint.setTextColor(C_MUTED);
+            hint.setTextSize(14);
+            hint.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(28);
+            list.addView(hint, lp);
+        } else {
+            int maxBubble = (int) (getResources().getDisplayMetrics().widthPixels * 0.74f);
+            for (Message m : messages) {
+                boolean mine = m.isFromMike();
+
+                LinearLayout row = new LinearLayout(getContext());
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(mine ? Gravity.END : Gravity.START);
+
+                LinearLayout wrap = new LinearLayout(getContext());
+                wrap.setOrientation(LinearLayout.VERTICAL);
+                wrap.setGravity(mine ? Gravity.END : Gravity.START);
+
+                TextView bubble = new TextView(getContext());
+                bubble.setText(m.text);
+                bubble.setTextColor(C_TEXT);
+                bubble.setTextSize(15);
+                bubble.setLineSpacing(0, 1.15f);
+                bubble.setPadding(dp(13), dp(9), dp(13), dp(9));
+                bubble.setMaxWidth(maxBubble);
+                float big = dp(18);
+                float small = dp(5);
+                float[] radii = mine
+                        ? new float[]{big, big, big, big, small, small, big, big}
+                        : new float[]{big, big, big, big, big, big, small, small};
+                bubble.setBackground(roundedRadii(mine ? C_MIKE : C_BUFFY, radii));
+                wrap.addView(bubble, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+                if (mine) {
+                    boolean failed = failedKeys != null && failedKeys.contains(m.key());
+                    TextView status = new TextView(getContext());
+                    status.setTextSize(11);
+                    status.setPadding(dp(4), dp(3), dp(4), 0);
+                    if (failed) {
+                        status.setText("Not sent \u00b7 Retry");
+                        status.setTextColor(C_FAILED);
+                        status.setClickable(true);
+                        status.setOnClickListener(v -> listener.onRetry(m));
+                    } else {
+                        status.setText("Sent");
+                        status.setTextColor(C_MUTED);
+                    }
+                    wrap.addView(status, new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                }
+
+                row.addView(wrap, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                rowLp.bottomMargin = dp(9);
+                list.addView(row, rowLp);
+            }
+        }
+
+        if (stick) {
+            scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+        }
+    }
+
+    private boolean isNearBottom() {
+        View child = scroll.getChildAt(0);
+        if (child == null || scroll.getHeight() == 0) return true;
+        return (child.getBottom() - scroll.getHeight() - scroll.getScrollY()) <= dp(120);
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        // Let the panel handle Back even before the text box is tapped.
+        post(this::requestFocus);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                listener.onClose();
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private GradientDrawable rounded(int color, float radius, int strokeColor, int strokeDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(radius);
+        if (strokeDp > 0) {
+            g.setStroke(dp(strokeDp), strokeColor);
+        }
+        return g;
+    }
+
+    private GradientDrawable roundedRadii(int color, float[] radii) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadii(radii);
+        return g;
+    }
+
+    private int dp(float v) {
+        return Math.round(v * density);
+    }
+}

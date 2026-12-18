@@ -109,6 +109,8 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         running = true;
         main = new Handler(Looper.getMainLooper());
         io = Executors.newSingleThreadExecutor();
+        // App start: delete files older than 30 days from the Buffy folder, oldest first.
+        io.execute(() -> BuffyStore.cleanup(this));
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
 
@@ -474,11 +476,16 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         if (ACTION_SEND_SCREEN_STILL.equals(action)) mime = "image/jpeg";
         String caption = intent.getStringExtra(EXTRA_CAPTION);
         boolean notify = intent.getBooleanExtra(EXTRA_NOTIFY, true);
+        final String saveName = name;
         boolean ok = engine.sendAttachment(file, kind, mime, name, caption, notify);
         if (!ok) {
             file.delete();
             Toast.makeText(this, "File is too big. Limit is 50 MB per file.", Toast.LENGTH_LONG).show();
         } else {
+            // Lasting copy in the Buffy folder (Attach, Camera, Video, Screen shutter).
+            // The cache copy stays for upload and retry.
+            io.execute(() -> BuffyStore.save(this, file,
+                    BuffyFolder.mikeName(saveName, System.currentTimeMillis())));
             if (panel != null) panel.clearInput();
             if (caption != null && !caption.isEmpty() && caption.equals(uiState.draft().trim())) {
                 uiState.clearDraft();
@@ -714,6 +721,10 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         if (!ok) {
             f.delete();
             Toast.makeText(this, "Could not send the screenshot.", Toast.LENGTH_SHORT).show();
+        } else {
+            // Lasting copy in the Buffy folder; the cache copy stays for upload and retry.
+            io.execute(() -> BuffyStore.save(this, f,
+                    BuffyFolder.mikeName(f.getName(), System.currentTimeMillis())));
         }
         updateBadge();
         schedulePoll(POLL_CLOSED_MS);

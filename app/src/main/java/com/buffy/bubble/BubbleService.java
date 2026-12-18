@@ -43,6 +43,7 @@ public class BubbleService extends Service implements ChatEngine.Listener {
     private static final String PREFS = "bubble_prefs";
     private static final String KEY_MESSAGES = "messages_json";
     private static final String KEY_FAILED = "failed_keys";
+    private static final String KEY_PENDING = "pending_keys";
     private static final String KEY_X = "bubble_x";
     private static final String KEY_Y = "bubble_y";
 
@@ -84,8 +85,15 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         startAsForeground();
 
         engine = new ChatEngine(new SupabaseClient(), new NtfyClient(), io, main::post);
-        engine.loadCached(ChatStore.parseMessagesJson(prefs.getString(KEY_MESSAGES, "[]")), loadFailedKeys());
+        Set<String> cachedFailed = loadKeys(KEY_FAILED);
+        Set<String> cachedPending = loadKeys(KEY_PENDING);
+        engine.loadCached(ChatStore.parseMessagesJson(prefs.getString(KEY_MESSAGES, "[]")),
+                cachedFailed, cachedPending);
         engine.setListener(this);
+        // Pending messages from a stopped process are now loaded as failed. Clear the old list.
+        if (!cachedPending.isEmpty()) {
+            prefs.edit().putString(KEY_PENDING, "[]").apply();
+        }
 
         if (!Settings.canDrawOverlays(this)) {
             stopSelf();
@@ -231,6 +239,10 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         lp.gravity = Gravity.TOP | Gravity.START;
         lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                 | WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED;
+        if (Build.VERSION.SDK_INT >= 30) {
+            // Keep the overlay full screen. The panel lifts its card itself from the IME inset.
+            lp.setFitInsetsTypes(0);
+        }
         try {
             wm.addView(p, lp);
         } catch (Exception e) {
@@ -238,7 +250,7 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         }
         panel = p;
         // Show the local cache at once, then refresh from the row in the background.
-        panel.render(engine.messages(), engine.failedKeys(), true);
+        panel.render(engine.messages(), engine.failedKeys(), engine.pendingKeys(), true);
         panel.requestFocus();
         engine.poll();
         schedulePoll(POLL_OPEN_MS);
@@ -269,19 +281,21 @@ public class BubbleService extends Service implements ChatEngine.Listener {
     }
 
     @Override
-    public void onChanged(List<Message> messages, Set<String> failedKeys, boolean scrollToBottom) {
+    public void onChanged(List<Message> messages, Set<String> failedKeys, Set<String> pendingKeys,
+                          boolean scrollToBottom) {
         prefs.edit()
                 .putString(KEY_MESSAGES, ChatStore.messagesJson(messages))
                 .putString(KEY_FAILED, new JSONArray(failedKeys).toString())
+                .putString(KEY_PENDING, new JSONArray(pendingKeys).toString())
                 .apply();
         if (panel != null) {
-            panel.render(messages, failedKeys, scrollToBottom);
+            panel.render(messages, failedKeys, pendingKeys, scrollToBottom);
         }
     }
 
-    private Set<String> loadFailedKeys() {
+    private Set<String> loadKeys(String prefsKey) {
         Set<String> out = new LinkedHashSet<>();
-        String raw = prefs.getString(KEY_FAILED, "[]");
+        String raw = prefs.getString(prefsKey, "[]");
         try {
             JSONArray arr = new JSONArray(raw);
             for (int i = 0; i < arr.length(); i++) {

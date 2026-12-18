@@ -4,10 +4,12 @@ A small floating chat bubble for Mike. It sits over any app, like a Messenger ch
 Tap it and a small dark chat panel opens over what Mike is doing. Messages go to the
 shared Supabase row, and Buffy's replies show up without a manual refresh. You can also
 send pictures, videos and files: they upload to Supabase Storage and the row message holds
-the public link and the file facts.
+the public link and the file facts. Pictures in messages show inside the chat: a picture
+link in Buffy's text, or Mike's own picture file, shows a thumbnail under the message.
+Tap it to open the picture full screen with zoom.
 
 - Package: `com.buffy.bubble`
-- Version: `0.4.0` (versionCode 5)
+- Version: `0.5.0` (versionCode 6)
 - Min Android: 8.0 (API 26). Built and tested against Android 15 (API 35).
 - Cost: none. No paid services, no AI model or API key inside the app.
 
@@ -130,7 +132,23 @@ the public link and the file facts.
       so the row is never changed.
     - Stars, reactions and hidden messages are stored on the phone only (app prefs), so the
       shared row format Buffy reads is not changed. Forward and Select more are not built.
-11. **Quick Settings tile** - "Buffy Bubble" tile opens the chat panel (or the setup screen
+11. **Pictures in chat** - a message shows its picture inside the bubble:
+    - When a message from Buffy has a picture link in its text (an http(s) link ending in
+      `.jpg`, `.jpeg`, `.png`, `.webp` or `.gif`, for example the public Supabase bucket
+      link), the app shows the picture under the text. Links that are not pictures are
+      ignored and stay as plain text.
+    - Mike's own picture and screen messages show a small thumbnail under the file line.
+      Other files (video, PDF, and so on) keep their file line only.
+    - The picture downloads to the phone and is kept in the app cache, so it shows again
+      without a new download. A small box says "Loading picture..." while it loads. If the
+      download or decode fails, the box says "Picture failed to load" and shows the link
+      as text.
+    - Tap any picture to open it full screen: a black viewer with a **Close** button,
+      pinch zoom, double-tap zoom (double-tap again to fit) and drag when zoomed. Back
+      closes the viewer, not the panel.
+    - A Buffy reply with a picture lights the red dot on the bubble like any other reply.
+    - The app only reads the row. The row format is not changed.
+12. **Quick Settings tile** - "Buffy Bubble" tile opens the chat panel (or the setup screen
     if the permission is off). Add it from the Quick Settings edit screen.
 
 ## Project layout
@@ -142,7 +160,11 @@ app/src/main/java/com/buffy/bubble/
   BubbleView.java           the draggable chat head: side tab, slide out/in, red dot (custom view)
   BubbleState.java          pure state: opacity clamp, unread dot, draft on minimize vs close
   MessageMarks.java         local stars, reactions, hidden messages, time and delivery text
-  ChatPanel.java            the dark chat panel with toolbar, opacity slider, keyboard lift
+  ImageLinks.java           finds picture links (.jpg/.jpeg/.png/.webp/.gif) in message text
+  ImageLoader.java          downloads pictures, memory and disk cache in the app cache
+  ZoomImageView.java        full screen picture view with pinch and double-tap zoom
+  ChatPanel.java            the dark chat panel with toolbar, opacity slider, keyboard lift,
+                            picture blocks and the full screen picture viewer
   BubbleTileService.java    Quick Settings tile
   ChatEngine.java           send / upload / delivered / failed / poll logic (pure Java, tested)
   ChatStore.java            row JSON, merge, de-dupe, sort, size helpers (pure Java, tested)
@@ -161,6 +183,7 @@ app/src/test/java/com/buffy/bubble/
   KeyboardLiftTest.java     panel lifts by the simulated keyboard inset
   BubbleStateTest.java      opacity clamp, unread dot state, minimize vs close draft
   MessageMarksTest.java     reactions, stars, hidden filter, JSON round trip, info text
+  ImageLinksTest.java       picture link detection for .jpg/.jpeg/.png/.webp/.gif, other links ignored
   LiveSupabaseCheck.java    manual live check (run by hand, not part of gradle test)
 keystore/buffy-bubble.jks release signing key (self-signed, sideload only)
 release/                    signed APK checksums for released versions
@@ -192,7 +215,7 @@ Unit tests run on the normal JVM with JUnit 4:
 gradle testDebugUnitTest
 ```
 
-81 tests cover: message ordering, de-dupe, row JSON format, attachment fields, cache
+97 tests cover: message ordering, de-dupe, row JSON format, attachment fields, cache
 round trip, Sending -> Delivered only after row read-back, Failed on save failure or
 missing from the row, retry, ntfy after confirmed delivery, polling for Buffy replies,
 keyboard lift math, file size formatting and limits, Storage upload request and public
@@ -203,7 +226,10 @@ red dot state (Buffy replies, sending, waiting, clears on open, replies seen whi
 minimize (keeps draft) vs close (drops draft), navigation bar and cutout inset lift
 (3-button bar, gesture bar, keyboard open, cutout, never the sum), and message marks
 (reaction set/replace/remove, star toggle and starred list order, hide filter, JSON
-round trip, time and delivery text).
+round trip, time and delivery text), picture link detection (the five picture extensions,
+case, query strings, links inside a sentence, surrounding punctuation, non-picture and
+non-http links ignored, first picture wins, attachment link or text link), and the red dot
+for a Buffy reply with a picture link.
 
 The live row check is manual and uses the real network. It needs only the four pure-Java
 classes plus the `org.json` jar (the Gradle cache has it after a test run):
@@ -228,7 +254,7 @@ publishable key cannot delete rows, so that self-test row stays in the table.
 - Real camera and video recorder on the OnePlus 12 (content:// outbox handoff, no gallery copy).
 - Real system file picker, and Drive shown as a picker source.
 - Real screen capture prompt, the status bar chip, preview window and Stop button.
-- Real uploads to the `buffy-bubble` bucket once Mike creates it.
+- Real uploads to the `buffy-bubble` bucket from the phone (the bucket works; Buffy tested upload and public read).
 - Real keyboard behavior on the OnePlus 12.
 - Side tab look, slide out/in, dragging and snapping on the phone.
 - Home and Recents hiding the panel to the tab (the panel window focus-loss path).
@@ -240,6 +266,10 @@ publishable key cannot delete rows, so that self-test row stays in the table.
   with the keyboard closed and open.
 - The long-press message menu on the phone: Copy toast, Share sheet, Star and the starred
   list, Info, reactions, Hide on this phone, and that they stay after an app restart.
+- Pictures inside chat on the phone: a Buffy picture link showing under the text, the
+  loading box, a failed picture showing "Picture failed to load" with the link, Mike's own
+  picture thumbnail, the full screen viewer, pinch and double-tap zoom, and Back closing
+  the viewer only.
 
 ## Install on a OnePlus 12 (ColorOS / OxygenOS)
 

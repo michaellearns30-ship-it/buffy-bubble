@@ -193,7 +193,7 @@ public class ChatPanel extends FrameLayout {
 
         // Plain note about limits, screen share and the message menu.
         TextView note = new TextView(context);
-        note.setText("Files up to 50 MB. Storage 1 GB total. Screen sends still pictures; Buffy is not watching live. Long-press a message for Copy, Share, Star, Info and reactions.");
+        note.setText("Files up to 50 MB. Storage 1 GB total. Screen sends one picture per Shutter tap; Buffy is not watching live. Long-press a message for Copy, Share, Star, Info and reactions.");
         note.setTextColor(C_MUTED);
         note.setTextSize(10);
         note.setPadding(dp(14), dp(2), dp(14), dp(2));

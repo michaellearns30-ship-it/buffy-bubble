@@ -2,17 +2,18 @@
 
 A small floating chat bubble for Mike. It sits over any app, like a Messenger chat head.
 Tap it and a small dark chat panel opens over what Mike is doing. Messages go to the
-shared Supabase row, and Buffy's replies show up without a manual refresh. You can also
-send pictures, videos and files: they upload to Supabase Storage and the row message holds
-the public link and the file facts. Pictures in messages show inside the chat: a picture
-link in Buffy's text, or Mike's own picture file, shows a thumbnail under the message.
-Tap it to open the picture full screen with zoom. Screen share is shutter-only: one picture
-per tap on the Shutter button, no timer. Pictures and small videos shared with Buffy are
-kept in one `Buffy` folder on the phone, and files older than 30 days are deleted
-automatically.
+shared Supabase row, and Buffy's replies show up without a manual refresh. A **Wake**
+button in the chat (or sending `check bubble`) wakes Buffy with a high-priority ntfy ping.
+You can also send pictures, videos and files: they upload to Supabase Storage and the row
+message holds the public link and the file facts. Pictures in messages show inside the
+chat: a picture link in Buffy's text, or Mike's own picture file, shows a thumbnail under
+the message. Tap it to open the picture full screen with zoom. Screen share is
+shutter-only: one picture per tap on the Shutter button, no timer. Pictures and small
+videos shared with Buffy are kept in one `Buffy` folder on the phone, and files older
+than 30 days are deleted automatically.
 
 - Package: `com.buffy.bubble`
-- Version: `0.6.0` (versionCode 7)
+- Version: `0.7.0` (versionCode 8)
 - Min Android: 8.0 (API 26). Built and tested against Android 15 (API 35).
 - Cost: none. No paid services, no AI model or API key inside the app.
 
@@ -73,6 +74,13 @@ automatically.
    to confirm it, then posts `Bubble: <text>` to `https://ntfy.sh/bloodxcode-vault-9482`.
    ntfy is a wake-up ping only; its result does not change the delivered state. A message
    that was still Sending when the app stopped loads as Failed on the next start.
+   **Wake Buffy**: tap the **Wake** button beside Send, or send a message that is exactly
+   `check bubble` (ignoring case and extra spaces). It does the same thing: it sends
+   `check bubble` as a normal message (Sending, Delivered or Failed, with retry), then
+   after the row read-back sends the wake ping. The wake ping goes to the same ntfy topic
+   with the same `Bubble: check bubble` body, plus the title `Wake Buffy` and priority
+   `high`, so a Tasker profile can tell it apart. A short toast says `Wake ping sent` or
+   `Wake ping failed`; the message still shows Delivered when only the ping fails.
 5. **File, picture and video messages** - buttons above the text box:
    - **Attach** - system file picker for any file, image or video.
    - **Camera** - takes a picture with the phone camera and sends it straight. The picture
@@ -171,6 +179,12 @@ automatically.
       days old are never deleted. The setup screen shows the folder path and this rule.
 13. **Quick Settings tile** - "Buffy Bubble" tile opens the chat panel (or the setup screen
     if the permission is off). Add it from the Quick Settings edit screen.
+14. **Wake Buffy** - the **Wake** button in the input row (beside Send) sends `check bubble`
+    and fires the wake ping. Typing `check bubble` and tapping Send does exactly the same.
+    The wake ping is an ntfy message on `bloodxcode-vault-9482` (the topic Tasker catches)
+    with title `Wake Buffy` and priority `high`. It does not talk to Buffy's cloud directly:
+    the last step from ntfy to Buffy has to be done by Mike's Tasker profile or Wake Hub
+    (Wake Hub only listens to Telegram, and its bot token stays on the phone).
 
 ## Project layout
 
@@ -196,7 +210,8 @@ app/src/main/java/com/buffy/bubble/
   KeyboardLift.java         bottom margin math for the keyboard inset (pure Java, tested)
   StorageClient.java        Supabase Storage upload and public link (pure Java, tested)
   SupabaseClient.java       REST read and upsert (pure Java)
-  NtfyClient.java           ntfy POST (pure Java)
+  NtfyClient.java           ntfy POST and wake ping (pure Java)
+  Wake.java                 "check bubble" wake text rule (pure Java, tested)
   Message.java              one message, with optional file fields
   PickerActivity.java       invisible activity: system picker, camera, video, screen prompt
   OutboxProvider.java       serves app-cache capture files to the camera via content://
@@ -211,6 +226,7 @@ app/src/test/java/com/buffy/bubble/
   ImageLinksTest.java       picture link detection for .jpg/.jpeg/.png/.webp/.gif, other links ignored
   ShutterTest.java          one picture per tap, no picture without a tap (no timer)
   BuffyFolderTest.java      30 day clean-up oldest first, newer files kept, copy and names
+  WakeTest.java             "check bubble" wake text match (case, spaces, other text)
   LiveSupabaseCheck.java    manual live check (run by hand, not part of gradle test)
 keystore/buffy-bubble.jks release signing key (self-signed, sideload only)
 release/                    signed APK checksums for released versions
@@ -242,7 +258,7 @@ Unit tests run on the normal JVM with JUnit 4:
 gradle testDebugUnitTest
 ```
 
-115 tests cover: message ordering, de-dupe, row JSON format, attachment fields, cache
+124 tests cover: message ordering, de-dupe, row JSON format, attachment fields, cache
 round trip, Sending -> Delivered only after row read-back, Failed on save failure or
 missing from the row, retry, ntfy after confirmed delivery, polling for Buffy replies,
 keyboard lift math, file size formatting and limits, Storage upload request and public
@@ -259,7 +275,10 @@ non-http links ignored, first picture wins, attachment link or text link), and t
 for a Buffy reply with a picture link, the shutter rule (one picture per tap, no picture
 without a tap, pending taps dropped on stop), and the Buffy folder (30 day clean-up
 deletes old files oldest first, keeps files 30 days old or newer, ignores subfolders,
-copy with unique names, clean-up after each save, file names).
+copy with unique names, clean-up after each save, file names), and the wake button
+(`check bubble` match ignoring case and spaces, wake ping body, title and high priority
+after confirmed delivery, failed ping keeps Delivered, failed save sends no ping and
+retry fires it, normal chat has no wake title).
 
 The live row check is manual and uses the real network. It needs only the four pure-Java
 classes plus the `org.json` jar (the Gradle cache has it after a test run):
@@ -305,6 +324,8 @@ publishable key cannot delete rows, so that self-test row stays in the table.
 - The Buffy folder on the phone: `/storage/emulated/0/Pictures/Buffy` visible in the Files
   app, copies of Mike's and Buffy's pictures, the 30 day clean-up, and the storage line on
   the setup screen.
+- The Wake button on the phone: the toast (`Wake ping sent` / `Wake ping failed`), the ntfy
+  notification with title `Wake Buffy`, and that the Tasker profile really wakes Buffy.
 
 ## Install on a OnePlus 12 (ColorOS / OxygenOS)
 

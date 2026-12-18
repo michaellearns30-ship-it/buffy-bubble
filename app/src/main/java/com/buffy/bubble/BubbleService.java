@@ -461,6 +461,11 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         updateBadge();
     }
 
+    @Override
+    public void onWakeResult(boolean pingOk) {
+        Toast.makeText(this, pingOk ? "Wake ping sent" : "Wake ping failed", Toast.LENGTH_SHORT).show();
+    }
+
     private void handleAttachment(String action, Intent intent) {
         String path = intent.getStringExtra(EXTRA_PATH);
         if (path == null) return;

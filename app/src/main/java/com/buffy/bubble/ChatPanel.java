@@ -68,6 +68,7 @@ public class ChatPanel extends FrameLayout {
     }
 
     private static final int C_MIKE = 0xFF2563EB;
+    private static final int C_WAKE = 0xFFB45309;
     private static final int C_BUFFY = 0xFF232C36;
     private static final int C_TEXT = 0xFFF1F5F9;
     private static final int C_MUTED = 0xFF93A3B5;
@@ -193,7 +194,7 @@ public class ChatPanel extends FrameLayout {
 
         // Plain note about limits, screen share and the message menu.
         TextView note = new TextView(context);
-        note.setText("Files up to 50 MB. Storage 1 GB total. Screen sends one picture per Shutter tap; Buffy is not watching live. Long-press a message for Copy, Share, Star, Info and reactions.");
+        note.setText("Files up to 50 MB. Storage 1 GB total. Screen sends one picture per Shutter tap; Buffy is not watching live. Tap Wake or send check bubble to wake Buffy. Long-press a message for Copy, Share, Star, Info and reactions.");
         note.setTextColor(C_MUTED);
         note.setTextSize(10);
         note.setPadding(dp(14), dp(2), dp(14), dp(2));
@@ -300,6 +301,22 @@ public class ChatPanel extends FrameLayout {
         }
         inputRow.addView(input, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
+        TextView wake = new TextView(context);
+        wake.setText("Wake");
+        wake.setContentDescription("Wake Buffy");
+        wake.setTextColor(0xFFFFFFFF);
+        wake.setTextSize(14);
+        wake.setTypeface(Typeface.DEFAULT_BOLD);
+        wake.setGravity(Gravity.CENTER);
+        wake.setBackground(rounded(solidColor(C_WAKE), dp(20), 0, 0));
+        wake.setPadding(dp(12), dp(10), dp(12), dp(10));
+        wake.setClickable(true);
+        wake.setOnClickListener(v -> wakeBuffy());
+        LinearLayout.LayoutParams wakeLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        wakeLp.leftMargin = dp(6);
+        inputRow.addView(wake, wakeLp);
+
         TextView send = new TextView(context);
         send.setText("Send");
         send.setTextColor(0xFFFFFFFF);
@@ -307,12 +324,12 @@ public class ChatPanel extends FrameLayout {
         send.setTypeface(Typeface.DEFAULT_BOLD);
         send.setGravity(Gravity.CENTER);
         send.setBackground(rounded(solidColor(C_MIKE), dp(20), 0, 0));
-        send.setPadding(dp(18), dp(10), dp(18), dp(10));
+        send.setPadding(dp(14), dp(10), dp(14), dp(10));
         send.setClickable(true);
         send.setOnClickListener(v -> submit());
         LinearLayout.LayoutParams sendLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        sendLp.leftMargin = dp(8);
+        sendLp.leftMargin = dp(6);
         inputRow.addView(send, sendLp);
 
         card.addView(inputRow, new LinearLayout.LayoutParams(
@@ -478,6 +495,16 @@ public class ChatPanel extends FrameLayout {
         if (text.isEmpty()) return;
         input.setText("");
         listener.onSend(text);
+    }
+
+    /**
+     * Wake Buffy: sends "check bubble" through the normal send path, so it shows Sending,
+     * Delivered or Failed and fires the wake ping only after the row read-back confirms it.
+     * A draft that is not the wake text stays in the text box.
+     */
+    private void wakeBuffy() {
+        if (Wake.isWakeText(input.getText().toString())) input.setText("");
+        listener.onSend(Wake.TEXT);
     }
 
     /** Rebuilds the bubbles. Runs on the UI thread. */

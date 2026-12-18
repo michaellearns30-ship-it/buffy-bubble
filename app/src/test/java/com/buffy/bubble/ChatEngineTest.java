@@ -18,6 +18,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -31,7 +32,8 @@ import java.util.concurrent.Executor;
 
 /**
  * Runs the real ChatEngine + SupabaseClient + NtfyClient against a local fake HTTP server.
- * This checks the save, failure, retry, ntfy and poll logic without touching the real row.
+ * This checks the save, read-back confirmation, failure, retry, ntfy and poll logic
+ * without touching the real row.
  */
 public class ChatEngineTest {
 
@@ -45,15 +47,22 @@ public class ChatEngineTest {
     private volatile List<Message> row = new ArrayList<>();
     private final List<String> ntfyBodies = Collections.synchronizedList(new ArrayList<>());
     private volatile boolean failWrites = false;
+    private volatile boolean dropWrites = false;
     private volatile boolean failNtfy = false;
+    private volatile boolean failReadAfterWrite = false;
+    private volatile boolean wroteOnce = false;
+    private volatile int getCount = 0;
     private volatile String lastPrefer = null;
     private volatile String lastQuery = null;
+    private volatile String lastWriteQuery = null;
 
     private List<Message> lastMessages = new ArrayList<>();
     private Set<String> lastFailed = new LinkedHashSet<>();
+    private Set<String> lastPending = new LinkedHashSet<>();
     private int changeCount = 0;
     private boolean lastScrollFlag = false;
     private boolean anyScrollFlag = false;
+    private boolean sawPending = false;
 
     @Before
     public void setUp() throws Exception {
@@ -61,6 +70,10 @@ public class ChatEngineTest {
             if (path.equals("/rest/v1/workshop_ledger")) {
                 lastQuery = query;
                 if ("GET".equals(method)) {
+                    getCount++;
+                    if (failReadAfterWrite && wroteOnce) {
+                        return new FakeServer.Resp(500, "{\"message\":\"read-back failed\"}");
+                    }
                     if (query == null || !query.contains("id=eq.buffy-bubble") || !query.contains("select=data")) {
                         return new FakeServer.Resp(400, "{\"message\":\"bad query\"}");
                     }
@@ -75,6 +88,7 @@ public class ChatEngineTest {
                 if ("POST".equals(method) || "PATCH".equals(method)) {
                     String prefer = headers.get("prefer");
                     lastPrefer = prefer;
+                    lastWriteQuery = query;
                     if (failWrites) {
                         return new FakeServer.Resp(500, "{\"message\":\"simulated failure\"}");
                     }
@@ -87,6 +101,11 @@ public class ChatEngineTest {
                     JSONObject parsed = new JSONObject(body);
                     if (!"buffy-bubble".equals(parsed.getString("id"))) {
                         return new FakeServer.Resp(400, "{\"message\":\"bad id\"}");
+                    }
+                    wroteOnce = true;
+                    if (dropWrites) {
+                        // Accepted by the server, but the row never changes.
+                        return new FakeServer.Resp(201, "");
                     }
                     row = ChatStore.fromJsonArray(parsed.getJSONObject("data").getJSONArray("messages"));
                     return new FakeServer.Resp(201, "");
@@ -104,9 +123,11 @@ public class ChatEngineTest {
         ntfy = new NtfyClient("http://127.0.0.1:" + server.port() + "/ntfy");
 
         engine = new ChatEngine(supabase, ntfy, direct, directUi);
-        engine.setListener((messages, failedKeys, scrollToBottom) -> {
+        engine.setListener((messages, failedKeys, pendingKeys, scrollToBottom) -> {
             lastMessages = new ArrayList<>(messages);
             lastFailed = new LinkedHashSet<>(failedKeys);
+            lastPending = new LinkedHashSet<>(pendingKeys);
+            if (!pendingKeys.isEmpty()) sawPending = true;
             lastScrollFlag = scrollToBottom;
             if (scrollToBottom) anyScrollFlag = true;
             changeCount++;
@@ -119,38 +140,69 @@ public class ChatEngineTest {
     }
 
     @Test
-    public void sendShowsSentSavesRowAndPublishesNtfy() {
+    public void sendShowsSendingThenDeliveredAfterRowReadBack() {
         engine.send("Hello Buffy");
 
         assertEquals(1, lastMessages.size());
         assertEquals("mike", lastMessages.get(0).from);
         assertEquals("Hello Buffy", lastMessages.get(0).text);
-        assertTrue("message must show as Sent right away", lastFailed.isEmpty());
+        assertTrue("message must show Sending first", sawPending);
+        assertTrue("message must end as Delivered, not failed", lastFailed.isEmpty());
+        assertTrue("message must not stay pending after confirmation", lastPending.isEmpty());
         assertTrue("send must ask for scroll to bottom", anyScrollFlag);
 
         assertEquals(1, row.size());
         assertEquals("Hello Buffy", row.get(0).text);
         assertEquals(1, ntfyBodies.size());
         assertEquals("Bubble: Hello Buffy", ntfyBodies.get(0));
+        assertEquals("one read before save plus one read-back", 2, getCount);
         assertTrue(lastPrefer.contains("resolution=merge-duplicates"));
-        assertTrue(lastQuery.contains("on_conflict=id"));
+        assertTrue(lastWriteQuery.contains("on_conflict=id"));
     }
 
     @Test
-    public void failedSaveMarksNotSentAndRetrySavesOnce() {
+    public void saveAcceptedButMissingFromRowReadBackShowsFailed() {
+        dropWrites = true;
+        engine.send("Never stored");
+
+        assertEquals(1, lastMessages.size());
+        assertEquals(1, lastFailed.size());
+        assertEquals(lastMessages.get(0).key(), lastFailed.iterator().next());
+        assertTrue("must not stay pending after failed read-back", lastPending.isEmpty());
+        assertEquals("row never changed, so ntfy must not fire", 0, ntfyBodies.size());
+        assertEquals(2, getCount);
+    }
+
+    @Test
+    public void readBackFailureShowsFailedNotDelivered() {
+        failReadAfterWrite = true;
+        engine.send("No confirmation");
+
+        assertEquals(1, lastFailed.size());
+        assertEquals(lastMessages.get(0).key(), lastFailed.iterator().next());
+        assertTrue(lastPending.isEmpty());
+        assertEquals("ntfy must wait for confirmed delivery", 0, ntfyBodies.size());
+    }
+
+    @Test
+    public void failedSaveShowsFailedAndRetryDelivers() {
         failWrites = true;
         engine.send("Retry me");
 
         assertEquals(1, lastMessages.size());
         assertEquals(1, lastFailed.size());
         assertEquals(lastMessages.get(0).key(), lastFailed.iterator().next());
+        assertTrue(lastPending.isEmpty());
         assertEquals(0, row.size());
         assertEquals("ntfy must wait for a saved message", 0, ntfyBodies.size());
 
         failWrites = false;
+        sawPending = false;
         engine.retry(lastMessages.get(0));
 
-        assertTrue("retry must show Sent at once", lastFailed.isEmpty());
+        assertTrue("retry must show Sending first", sawPending);
+        assertTrue("retry must end as Delivered", lastFailed.isEmpty());
+        assertTrue(lastPending.isEmpty());
         assertEquals(1, row.size());
         assertEquals("Retry me", row.get(0).text);
         assertEquals(1, ntfyBodies.size());
@@ -159,24 +211,57 @@ public class ChatEngineTest {
     }
 
     @Test
-    public void failedRetryStaysNotSent() {
+    public void failedRetryStaysFailed() {
         failWrites = true;
         engine.send("Still broken");
         engine.retry(engine.messages().get(0));
 
         assertEquals(1, lastFailed.size());
+        assertTrue(lastPending.isEmpty());
         assertEquals(0, row.size());
         assertEquals(0, ntfyBodies.size());
     }
 
     @Test
-    public void ntfyFailureDoesNotMarkMessageNotSent() {
+    public void ntfyFailureDoesNotChangeDeliveredState() {
         failNtfy = true;
         engine.send("Saved without ntfy");
 
         assertTrue(lastFailed.isEmpty());
+        assertTrue(lastPending.isEmpty());
         assertEquals(1, row.size());
         assertEquals(1, ntfyBodies.size());
+    }
+
+    @Test
+    public void pendingIsVisibleUntilTheSaveAndReadBackFinish() {
+        QueueExecutor queue = new QueueExecutor();
+        ChatEngine gated = new ChatEngine(supabase, ntfy, queue, directUi);
+        List<Set<String>> pendingSeen = new ArrayList<>();
+        List<Set<String>> failedSeen = new ArrayList<>();
+        gated.setListener((messages, failedKeys, pendingKeys, scrollToBottom) -> {
+            pendingSeen.add(new LinkedHashSet<>(pendingKeys));
+            failedSeen.add(new LinkedHashSet<>(failedKeys));
+        });
+
+        gated.send("Hold on");
+
+        assertEquals(1, gated.messages().size());
+        assertEquals("message must be pending while the save is in flight",
+                1, gated.pendingKeys().size());
+        assertTrue(gated.failedKeys().isEmpty());
+        assertEquals(0, row.size());
+        assertEquals(1, pendingSeen.size());
+        assertEquals(1, pendingSeen.get(0).size());
+
+        queue.runAll();
+
+        assertTrue(gated.pendingKeys().isEmpty());
+        assertTrue(gated.failedKeys().isEmpty());
+        assertEquals(1, row.size());
+        assertEquals(2, pendingSeen.size());
+        assertTrue(pendingSeen.get(1).isEmpty());
+        assertTrue(failedSeen.get(1).isEmpty());
     }
 
     @Test
@@ -241,12 +326,26 @@ public class ChatEngineTest {
     public void cachedMessagesLoadWithoutNetwork() {
         ChatEngine offline = new ChatEngine(supabase, ntfy, direct, directUi);
         Message cached = new Message("buffy", "from cache", "2026-12-18T09:00:00.000Z");
-        offline.loadCached(Collections.singletonList(cached), Collections.singleton(cached.key()));
+        offline.loadCached(Collections.singletonList(cached), Collections.singleton(cached.key()),
+                Collections.<String>emptySet());
 
         assertEquals(1, offline.messages().size());
         assertEquals("from cache", offline.messages().get(0).text);
         assertTrue(offline.failedKeys().contains(cached.key()));
+        assertTrue(offline.pendingKeys().isEmpty());
         assertEquals(0, row.size());
+    }
+
+    @Test
+    public void cachedPendingMessageLoadsAsFailedSoRetryIsPossible() {
+        ChatEngine offline = new ChatEngine(supabase, ntfy, direct, directUi);
+        Message pending = new Message("mike", "was sending", "2026-12-18T09:00:00.000Z");
+        offline.loadCached(Collections.singletonList(pending), Collections.<String>emptySet(),
+                Collections.singleton(pending.key()));
+
+        assertTrue("unconfirmed message must not look delivered",
+                offline.failedKeys().contains(pending.key()));
+        assertTrue(offline.pendingKeys().isEmpty());
     }
 
     @Test
@@ -256,6 +355,22 @@ public class ChatEngineTest {
         assertEquals(0, engine.messages().size());
         assertEquals(0, row.size());
         assertEquals(0, changeCount);
+    }
+
+    /** Executor that holds runnables until the test runs them. */
+    static final class QueueExecutor implements Executor {
+        private final ArrayDeque<Runnable> queue = new ArrayDeque<>();
+
+        @Override
+        public void execute(Runnable command) {
+            queue.add(command);
+        }
+
+        void runAll() {
+            while (!queue.isEmpty()) {
+                queue.poll().run();
+            }
+        }
     }
 
     /** Tiny one-request-at-a-time HTTP/1.1 server for JVM unit tests. */

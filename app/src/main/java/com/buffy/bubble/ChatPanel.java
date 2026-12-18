@@ -3,10 +3,12 @@ package com.buffy.bubble;
 import android.content.Context;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -35,6 +37,7 @@ public class ChatPanel extends FrameLayout {
     private static final int C_TEXT = 0xFFF1F5F9;
     private static final int C_MUTED = 0xFF93A3B5;
     private static final int C_FAILED = 0xFFFCA5A5;
+    private static final int C_DELIVERED = 0xFF86EFAC;
     private static final int C_PANEL = 0xFF151B22;
     private static final int C_INPUT = 0xFF1E2731;
     private static final int C_STROKE = 0xFF2A3542;
@@ -45,17 +48,23 @@ public class ChatPanel extends FrameLayout {
     private final ScrollView scroll;
     private final LinearLayout list;
     private final EditText input;
+    private final LinearLayout card;
+    private final FrameLayout.LayoutParams cardLp;
+    private final int baseBottomMargin;
+    private final int topInsetPx;
 
     public ChatPanel(Context context, Listener listener, int statusBarHeightPx) {
         super(context);
         this.listener = listener;
         this.density = context.getResources().getDisplayMetrics().density;
+        this.topInsetPx = statusBarHeightPx + dp(34);
+        this.baseBottomMargin = dp(10);
 
         setBackgroundColor(0x88000000);
         setFocusableInTouchMode(true);
         setOnClickListener(v -> listener.onClose());
 
-        LinearLayout card = new LinearLayout(context);
+        card = new LinearLayout(context);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setClickable(true);
         // Consume taps on the card so they do not reach the dim backdrop.
@@ -87,9 +96,9 @@ public class ChatPanel extends FrameLayout {
         header.addView(dot, dotLp);
 
         TextView sub = new TextView(context);
-        sub.setText("Chat");
+        sub.setText("Delivered = in the vault");
         sub.setTextColor(C_MUTED);
-        sub.setTextSize(13);
+        sub.setTextSize(12);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         subLp.leftMargin = dp(6);
@@ -175,10 +184,39 @@ public class ChatPanel extends FrameLayout {
         card.addView(inputRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+        cardLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
-        cardLp.setMargins(dp(8), statusBarHeightPx + dp(34), dp(8), dp(10));
+        cardLp.setMargins(dp(8), topInsetPx, dp(8), baseBottomMargin);
         addView(card, cardLp);
+    }
+
+    /**
+     * Keyboard inset arrives here when the IME opens or closes. The card bottom margin grows
+     * by the keyboard height, so the panel and the text box sit above the keyboard.
+     */
+    @Override
+    public WindowInsets onApplyWindowInsets(WindowInsets insets) {
+        int imeBottom;
+        if (Build.VERSION.SDK_INT >= 30) {
+            imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
+        } else {
+            imeBottom = Math.max(0, insets.getSystemWindowInsetBottom() - insets.getStableInsetBottom());
+        }
+        applyImeInset(imeBottom);
+        return insets;
+    }
+
+    /** Lifts the card above the keyboard. Runs on the UI thread. */
+    void applyImeInset(int imeBottomPx) {
+        int screenHeight = getResources().getDisplayMetrics().heightPixels;
+        int newBottom = KeyboardLift.bottomMargin(
+                baseBottomMargin, imeBottomPx, screenHeight, topInsetPx, dp(220));
+        if (newBottom == cardLp.bottomMargin) return;
+        cardLp.bottomMargin = newBottom;
+        card.setLayoutParams(cardLp);
+        if (imeBottomPx > 0) {
+            scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+        }
     }
 
     private void submit() {
@@ -189,7 +227,8 @@ public class ChatPanel extends FrameLayout {
     }
 
     /** Rebuilds the bubbles. Runs on the UI thread. */
-    public void render(List<Message> messages, Set<String> failedKeys, boolean scrollToBottom) {
+    public void render(List<Message> messages, Set<String> failedKeys, Set<String> pendingKeys,
+                       boolean scrollToBottom) {
         boolean stick = scrollToBottom || isNearBottom();
         list.removeAllViews();
 
@@ -234,17 +273,21 @@ public class ChatPanel extends FrameLayout {
 
                 if (mine) {
                     boolean failed = failedKeys != null && failedKeys.contains(m.key());
+                    boolean pending = pendingKeys != null && pendingKeys.contains(m.key());
                     TextView status = new TextView(getContext());
                     status.setTextSize(11);
                     status.setPadding(dp(4), dp(3), dp(4), 0);
                     if (failed) {
-                        status.setText("Not sent \u00b7 Retry");
+                        status.setText("Failed \u00b7 Tap to retry");
                         status.setTextColor(C_FAILED);
                         status.setClickable(true);
                         status.setOnClickListener(v -> listener.onRetry(m));
-                    } else {
-                        status.setText("Sent");
+                    } else if (pending) {
+                        status.setText("Sending\u2026");
                         status.setTextColor(C_MUTED);
+                    } else {
+                        status.setText("Delivered");
+                        status.setTextColor(C_DELIVERED);
                     }
                     wrap.addView(status, new LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -273,8 +316,9 @@ public class ChatPanel extends FrameLayout {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        // Let the panel handle Back even before the text box is tapped.
+        // Let the panel handle Back even before the text box is tapped, and ask for IME insets.
         post(this::requestFocus);
+        requestApplyInsets();
     }
 
     @Override

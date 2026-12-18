@@ -38,13 +38,15 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Captures still screen pictures on a timer while the user shares the screen.
- * Buffy is not watching live: each still is uploaded and a message is posted to the vault.
+ * Uses the system screen capture permission for two jobs:
+ *  - timed still pictures while the user shares the screen (Buffy is not watching live), and
+ *  - one screenshot for the Screenshot button, taken after the bubble and panel are gone.
  * The system consent prompt appears every time a new session starts.
  */
 public class ScreenShareService extends Service {
     public static final String ACTION_START = "com.buffy.bubble.action.SCREEN_START";
     public static final String ACTION_STOP = "com.buffy.bubble.action.SCREEN_STOP";
+    public static final String ACTION_SHOT = "com.buffy.bubble.action.SCREEN_SHOT";
     public static final String EXTRA_RESULT_CODE = "result_code";
     public static final String EXTRA_RESULT_DATA = "result_data";
 
@@ -54,6 +56,17 @@ public class ScreenShareService extends Service {
     private static final String KEY_INTERVAL = "screen_interval_s";
     private static final int DEFAULT_INTERVAL_S = 4;
     private static final int MAX_WIDTH = 960;
+    private static final int SHOT_MAX_WIDTH = 1440;
+    private static final long SHOT_FIRST_DELAY_MS = 450L;
+    private static final long SHOT_RETRY_MS = 120L;
+    private static final int SHOT_MAX_TRIES = 15;
+
+    /** True while timed screen stills are running. A new screenshot is refused meanwhile. */
+    private static volatile boolean sharing = false;
+
+    public static boolean isSharing() {
+        return sharing;
+    }
 
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
@@ -72,6 +85,9 @@ public class ScreenShareService extends Service {
     private int intervalSeconds = DEFAULT_INTERVAL_S;
     private boolean started = false;
     private boolean firstStill = true;
+    private boolean shotMode = false;
+    private boolean shotDone = false;
+    private int shotTries = 0;
 
     private final Runnable tick = new Runnable() {
         @Override
@@ -102,7 +118,11 @@ public class ScreenShareService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (started) return START_NOT_STICKY;
+        if (intent != null && ACTION_SHOT.equals(intent.getAction())) {
+            startShot(intent);
+            return START_NOT_STICKY;
+        }
+        if (started || shotMode) return START_NOT_STICKY;
         int resultCode = intent == null ? 0 : intent.getIntExtra(EXTRA_RESULT_CODE, 0);
         Intent resultData = intent == null ? null : (Intent) intent.getParcelableExtra(EXTRA_RESULT_DATA);
         if (resultData == null) {
@@ -132,9 +152,10 @@ public class ScreenShareService extends Service {
                     main.post(() -> stopSelf());
                 }
             }, captureHandler);
-            startCapture();
+            startCapture(MAX_WIDTH);
             showPreview();
             started = true;
+            sharing = true;
             main.postDelayed(tick, 1000L);
         } catch (Exception e) {
             stopSelf();
@@ -142,7 +163,84 @@ public class ScreenShareService extends Service {
         return START_NOT_STICKY;
     }
 
-    private void startCapture() {
+    /** One screenshot for the Screenshot button. No preview bar. */
+    private void startShot(Intent intent) {
+        if (started || shotMode) return;
+        shotMode = true;
+        shotTries = 0;
+        int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
+        Intent resultData = (Intent) intent.getParcelableExtra(EXTRA_RESULT_DATA);
+        if (resultData == null) {
+            failShot();
+            return;
+        }
+        Notification n = buildShotNotification();
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+        } else {
+            startForeground(NOTIF_ID, n);
+        }
+        try {
+            MediaProjectionManager mpm =
+                    (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+            projection = mpm.getMediaProjection(resultCode, resultData);
+            if (projection == null) {
+                failShot();
+                return;
+            }
+            captureThread = new HandlerThread("buffy-shot");
+            captureThread.start();
+            captureHandler = new Handler(captureThread.getLooper());
+            projection.registerCallback(new MediaProjection.Callback() {
+                @Override
+                public void onStop() {
+                    main.post(() -> {
+                        if (shotMode && !shotDone) {
+                            shotDone = true;
+                            notifyShotCancel();
+                        }
+                        stopSelf();
+                    });
+                }
+            }, captureHandler);
+            startCapture(SHOT_MAX_WIDTH);
+            // Wait for the system Allow prompt to finish closing before the first frame is taken.
+            main.postDelayed(this::grabShot, SHOT_FIRST_DELAY_MS);
+        } catch (Exception e) {
+            failShot();
+        }
+    }
+
+    private void grabShot() {
+        if (!shotMode || shotDone) return;
+        if (grabLatest()) return;
+        shotTries++;
+        if (shotTries < SHOT_MAX_TRIES && main != null) {
+            main.postDelayed(this::grabShot, SHOT_RETRY_MS);
+        } else {
+            failShot();
+        }
+    }
+
+    private void failShot() {
+        if (shotDone) {
+            stopSelf();
+            return;
+        }
+        shotDone = true;
+        notifyShotCancel();
+        stopSelf();
+    }
+
+    private void notifyShotCancel() {
+        try {
+            startService(new Intent(this, BubbleService.class)
+                    .setAction(BubbleService.ACTION_SHOT_CANCEL));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void startCapture(int maxWidth) {
         DisplayMetrics dm = getResources().getDisplayMetrics();
         int fullW = dm.widthPixels;
         int fullH = dm.heightPixels;
@@ -153,9 +251,9 @@ public class ScreenShareService extends Service {
         }
         int w = fullW;
         int h = fullH;
-        if (w > MAX_WIDTH) {
-            h = Math.max(2, Math.round(h * (MAX_WIDTH / (float) w)));
-            w = MAX_WIDTH;
+        if (w > maxWidth) {
+            h = Math.max(2, Math.round(h * (maxWidth / (float) w)));
+            w = maxWidth;
         }
         w = Math.max(2, w & ~1);
         h = Math.max(2, h & ~1);
@@ -182,13 +280,14 @@ public class ScreenShareService extends Service {
                 imageReader.getSurface(), null, captureHandler);
     }
 
-    private void grabLatest() {
+    /** Takes the newest frame and handles it (one screenshot or a timed still). */
+    private boolean grabLatest() {
         final Image img;
         synchronized (imageLock) {
             img = latestImage;
             latestImage = null;
         }
-        if (img == null) return;
+        if (img == null) return false;
         final int w = img.getWidth();
         final int h = img.getHeight();
         final long stamp = System.currentTimeMillis();
@@ -203,12 +302,20 @@ public class ScreenShareService extends Service {
             padded.copyPixelsFromBuffer(buffer);
             final Bitmap shot = rowPadding == 0 ? padded : Bitmap.createBitmap(padded, 0, 0, w, h);
             img.close();
-            io.execute(() -> saveAndSend(shot, stamp));
+            io.execute(() -> {
+                if (shotMode) {
+                    saveShot(shot);
+                } else {
+                    saveAndSend(shot, stamp);
+                }
+            });
+            return true;
         } catch (Exception e) {
             try {
                 img.close();
             } catch (Exception ignored) {
             }
+            return false;
         }
     }
 
@@ -240,6 +347,38 @@ public class ScreenShareService extends Service {
         } catch (Exception e) {
             if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
             if (out != null) out.delete();
+        }
+    }
+
+    /** Saves one screenshot in the app cache only and tells BubbleService it is ready. */
+    private void saveShot(Bitmap bitmap) {
+        File out = null;
+        boolean ok = false;
+        try {
+            out = new File(OutboxProvider.dir(this), "screenshot-" + System.currentTimeMillis() + ".jpg");
+            try (FileOutputStream os = new FileOutputStream(out)) {
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 85, os);
+            }
+            ok = out.length() > 0;
+        } catch (Exception e) {
+            ok = false;
+        } finally {
+            if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+        }
+        if (ok) {
+            try {
+                startService(new Intent(this, BubbleService.class)
+                        .setAction(BubbleService.ACTION_SHOT_READY)
+                        .putExtra(BubbleService.EXTRA_PATH, out.getAbsolutePath()));
+                shotDone = true;
+                main.post(this::stopSelf);
+            } catch (Exception e) {
+                out.delete();
+                failShot();
+            }
+        } else {
+            if (out != null) out.delete();
+            failShot();
         }
     }
 
@@ -326,9 +465,25 @@ public class ScreenShareService extends Service {
                 .build();
     }
 
+    private Notification buildShotNotification() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        NotificationChannel ch = new NotificationChannel(
+                CHANNEL_ID, "Screen share", NotificationManager.IMPORTANCE_LOW);
+        ch.setShowBadge(false);
+        nm.createNotificationChannel(ch);
+        return new Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_bubble)
+                .setContentTitle("Taking a screenshot")
+                .setContentText("Buffy is hidden while the picture is taken.")
+                .setOngoing(true)
+                .build();
+    }
+
     @Override
     public void onDestroy() {
         started = false;
+        sharing = false;
+        shotMode = false;
         if (main != null) main.removeCallbacksAndMessages(null);
         if (preview != null) {
             try {

@@ -50,6 +50,9 @@ public class ChatEngineTest {
 
     private volatile List<Message> row = new ArrayList<>();
     private final List<String> ntfyBodies = Collections.synchronizedList(new ArrayList<>());
+    private final List<String> ntfyTitles = Collections.synchronizedList(new ArrayList<>());
+    private final List<String> ntfyPriorities = Collections.synchronizedList(new ArrayList<>());
+    private final List<Boolean> wakeResults = Collections.synchronizedList(new ArrayList<>());
     private volatile boolean failWrites = false;
     private volatile boolean dropWrites = false;
     private volatile boolean failNtfy = false;
@@ -141,6 +144,8 @@ public class ChatEngineTest {
             }
             if (path.equals("/ntfy")) {
                 ntfyBodies.add(body);
+                ntfyTitles.add(headers.get("x-title"));
+                ntfyPriorities.add(headers.get("x-priority"));
                 return new FakeServer.Resp(failNtfy ? 500 : 200, "{}");
             }
             return new FakeServer.Resp(404, "{\"message\":\"not found\"}");
@@ -151,18 +156,28 @@ public class ChatEngineTest {
         storage = new StorageClient("http://127.0.0.1:" + server.port(), "test-key", "buffy-bubble");
 
         engine = new ChatEngine(supabase, ntfy, storage, direct, directUi);
-        engine.setListener((messages, failedKeys, pendingKeys, progress, scrollToBottom) -> {
-            lastMessages = new ArrayList<>(messages);
-            lastFailed = new LinkedHashSet<>(failedKeys);
-            lastPending = new LinkedHashSet<>(pendingKeys);
-            lastProgress = new HashMap<>(progress);
-            if (!pendingKeys.isEmpty()) sawPending = true;
-            for (Integer pct : progress.values()) {
-                if (pct != null && pct > 0) sawUploadProgress = true;
+        engine.setListener(new ChatEngine.Listener() {
+            @Override
+            public void onChanged(List<Message> messages, Set<String> failedKeys,
+                                  Set<String> pendingKeys, Map<String, Integer> progress,
+                                  boolean scrollToBottom) {
+                lastMessages = new ArrayList<>(messages);
+                lastFailed = new LinkedHashSet<>(failedKeys);
+                lastPending = new LinkedHashSet<>(pendingKeys);
+                lastProgress = new HashMap<>(progress);
+                if (!pendingKeys.isEmpty()) sawPending = true;
+                for (Integer pct : progress.values()) {
+                    if (pct != null && pct > 0) sawUploadProgress = true;
+                }
+                lastScrollFlag = scrollToBottom;
+                if (scrollToBottom) anyScrollFlag = true;
+                changeCount++;
             }
-            lastScrollFlag = scrollToBottom;
-            if (scrollToBottom) anyScrollFlag = true;
-            changeCount++;
+
+            @Override
+            public void onWakeResult(boolean pingOk) {
+                wakeResults.add(pingOk);
+            }
         });
     }
 
@@ -193,6 +208,65 @@ public class ChatEngineTest {
         assertTrue(lastPrefer.contains("resolution=merge-duplicates"));
         assertTrue(lastWriteQuery.contains("on_conflict=id"));
         assertEquals(0, uploadCount);
+    }
+
+    @Test
+    public void wakeTextSendsRowAndWakePingWithTitleAndHighPriority() {
+        engine.send("check bubble");
+
+        assertEquals(1, row.size());
+        assertEquals("check bubble", row.get(0).text);
+        assertTrue("wake message must show Sending first", sawPending);
+        assertTrue("wake message must end as Delivered", lastFailed.isEmpty());
+        assertTrue(lastPending.isEmpty());
+        assertEquals(1, ntfyBodies.size());
+        assertEquals("Bubble: check bubble", ntfyBodies.get(0));
+        assertEquals("wake ping needs a title for Tasker", Wake.PING_TITLE, ntfyTitles.get(0));
+        assertEquals("wake ping needs high priority", Wake.PING_PRIORITY, ntfyPriorities.get(0));
+        assertEquals(1, wakeResults.size());
+        assertTrue("ntfy accepted the wake ping", wakeResults.get(0));
+    }
+
+    @Test
+    public void wakePingFailureDoesNotChangeDeliveredState() {
+        failNtfy = true;
+        engine.send("check bubble");
+
+        assertTrue(lastFailed.isEmpty());
+        assertTrue(lastPending.isEmpty());
+        assertEquals(1, row.size());
+        assertEquals(1, wakeResults.size());
+        assertFalse("wake result must report the failed ntfy ping", wakeResults.get(0));
+    }
+
+    @Test
+    public void failedWakeSendsNoPingAndRetryFiresTheWakePing() {
+        failWrites = true;
+        engine.send("check bubble");
+
+        assertEquals(1, lastFailed.size());
+        assertEquals(0, ntfyBodies.size());
+        assertTrue("no wake ping until the row is confirmed", wakeResults.isEmpty());
+
+        failWrites = false;
+        engine.retry(lastMessages.get(0));
+
+        assertTrue(lastFailed.isEmpty());
+        assertEquals(1, row.size());
+        assertEquals(1, ntfyBodies.size());
+        assertEquals(Wake.PING_TITLE, ntfyTitles.get(0));
+        assertEquals(1, wakeResults.size());
+        assertTrue(wakeResults.get(0));
+    }
+
+    @Test
+    public void normalMessageHasNoWakeTitleOrWakeResult() {
+        engine.send("check the mail");
+
+        assertEquals(1, ntfyBodies.size());
+        assertEquals("Bubble: check the mail", ntfyBodies.get(0));
+        assertTrue("normal chat must not carry the wake title", ntfyTitles.get(0) == null);
+        assertTrue("normal chat must not report a wake result", wakeResults.isEmpty());
     }
 
     @Test

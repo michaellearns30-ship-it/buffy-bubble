@@ -19,11 +19,21 @@ public class MainActivity extends Activity {
     private Button btnStart;
     private Button btnOpen;
     private Button btnStop;
+    private TextView storageInfo;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
+
+        // App start: delete files older than 30 days from the Buffy folder, oldest first.
+        new Thread(() -> BuffyStore.cleanup(getApplicationContext())).start();
+
+        storageInfo = findViewById(R.id.storage_info);
+        storageInfo.setText("Buffy folder: " + BuffyStore.path(this)
+                + "\nPictures and small videos from you and Buffy are saved there."
+                + " Files older than 30 days are deleted automatically, oldest first."
+                + " The app cache keeps a copy only for upload and retry.");
 
         status = findViewById(R.id.status);
         btnPermission = findViewById(R.id.btn_permission);

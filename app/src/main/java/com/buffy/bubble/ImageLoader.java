@@ -30,6 +30,7 @@ public final class ImageLoader {
 
     private final ExecutorServiceHolder holder = new ExecutorServiceHolder();
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final Context app;
     private final LruCache<String, Bitmap> memory;
     private final File dir;
 
@@ -39,6 +40,7 @@ public final class ImageLoader {
     }
 
     private ImageLoader(Context app) {
+        this.app = app;
         int maxKb = (int) (Runtime.getRuntime().maxMemory() / 1024L / 8L);
         memory = new LruCache<String, Bitmap>(Math.max(4096, maxKb)) {
             @Override
@@ -71,6 +73,12 @@ public final class ImageLoader {
                 File f = new File(dir, nameFor(url));
                 if (!f.exists() || f.length() == 0) {
                     download(url, f);
+                    // Lasting copy in the Buffy folder for pictures Buffy sent. The cache
+                    // copy stays for fast display; the Buffy folder copy is the lasting one.
+                    try {
+                        BuffyStore.save(app, f, BuffyFolder.buffyName(url, System.currentTimeMillis()));
+                    } catch (Exception ignored) {
+                    }
                 }
                 bmp = decode(f, maxPx);
             } catch (Exception e) {

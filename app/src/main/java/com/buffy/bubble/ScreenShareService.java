@@ -6,7 +6,6 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
@@ -39,7 +38,8 @@ import java.util.concurrent.Executors;
 
 /**
  * Uses the system screen capture permission for two jobs:
- *  - timed still pictures while the user shares the screen (Buffy is not watching live), and
+ *  - shutter-only screen pictures while the user shares the screen: one picture per tap
+ *    on the Shutter button, no timer (Buffy is not watching live), and
  *  - one screenshot for the Screenshot button, taken after the bubble and panel are gone.
  * The system consent prompt appears every time a new session starts.
  */
@@ -52,16 +52,13 @@ public class ScreenShareService extends Service {
 
     private static final String CHANNEL_ID = "screen_share";
     private static final int NOTIF_ID = 2;
-    private static final String PREFS = "bubble_prefs";
-    private static final String KEY_INTERVAL = "screen_interval_s";
-    private static final int DEFAULT_INTERVAL_S = 4;
     private static final int MAX_WIDTH = 960;
     private static final int SHOT_MAX_WIDTH = 1440;
     private static final long SHOT_FIRST_DELAY_MS = 450L;
     private static final long SHOT_RETRY_MS = 120L;
     private static final int SHOT_MAX_TRIES = 15;
 
-    /** True while timed screen stills are running. A new screenshot is refused meanwhile. */
+    /** True while screen sharing is on. A new screenshot is refused meanwhile. */
     private static volatile boolean sharing = false;
 
     public static boolean isSharing() {
@@ -77,30 +74,14 @@ public class ScreenShareService extends Service {
     private ExecutorService io;
     private WindowManager wm;
     private LinearLayout preview;
-    private TextView intervalLabel;
-    private SharedPreferences prefs;
     private final Object imageLock = new Object();
+    private final Shutter shutter = new Shutter();
     private Image latestImage;
-    private long lastCaptureAt = 0L;
-    private int intervalSeconds = DEFAULT_INTERVAL_S;
     private boolean started = false;
     private boolean firstStill = true;
     private boolean shotMode = false;
     private boolean shotDone = false;
     private int shotTries = 0;
-
-    private final Runnable tick = new Runnable() {
-        @Override
-        public void run() {
-            if (!started) return;
-            long now = System.currentTimeMillis();
-            if (now - lastCaptureAt >= intervalSeconds * 1000L) {
-                lastCaptureAt = now;
-                grabLatest();
-            }
-            if (main != null) main.postDelayed(this, 1000L);
-        }
-    };
 
     @Override
     public void onCreate() {
@@ -108,8 +89,6 @@ public class ScreenShareService extends Service {
         main = new Handler(Looper.getMainLooper());
         io = Executors.newSingleThreadExecutor();
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        intervalSeconds = clampInterval(prefs.getInt(KEY_INTERVAL, DEFAULT_INTERVAL_S));
     }
 
     @Override
@@ -156,7 +135,8 @@ public class ScreenShareService extends Service {
             showPreview();
             started = true;
             sharing = true;
-            main.postDelayed(tick, 1000L);
+            // No timer: a picture is taken only when the user taps Shutter.
+            shutter.start();
         } catch (Exception e) {
             stopSelf();
         }
@@ -271,6 +251,7 @@ public class ScreenShareService extends Service {
                     }
                     latestImage = img;
                 }
+                if (!shotMode) tryShutter();
             } catch (Exception ignored) {
             }
         }, captureHandler);
@@ -280,7 +261,18 @@ public class ScreenShareService extends Service {
                 imageReader.getSurface(), null, captureHandler);
     }
 
-    /** Takes the newest frame and handles it (one screenshot or a timed still). */
+    /** One tap on the Shutter button: take exactly one picture from the shared screen. */
+    private void onShutterTap() {
+        if (shutter.tap()) tryShutter();
+    }
+
+    /** Takes one picture when a tap is waiting and a frame is ready. Never runs on a timer. */
+    private void tryShutter() {
+        if (shotMode || !shutter.hasPending()) return;
+        if (grabLatest()) shutter.take();
+    }
+
+    /** Takes the newest frame and handles it (one screenshot or one shutter picture). */
     private boolean grabLatest() {
         final Image img;
         synchronized (imageLock) {
@@ -331,6 +323,8 @@ public class ScreenShareService extends Service {
                 out.delete();
                 return;
             }
+            // Lasting copy in the Buffy folder; the cache copy stays for upload and retry.
+            BuffyStore.save(this, out, BuffyFolder.mikeName(out.getName(), stamp));
             Intent send = new Intent(this, BubbleService.class)
                     .setAction(BubbleService.ACTION_SEND_SCREEN_STILL)
                     .putExtra(BubbleService.EXTRA_PATH, out.getAbsolutePath())
@@ -399,18 +393,20 @@ public class ScreenShareService extends Service {
         info.setTextSize(11);
         box.addView(info);
 
-        intervalLabel = new TextView(this);
-        intervalLabel.setTextColor(0xFFBFDBFE);
-        intervalLabel.setTextSize(11);
-        intervalLabel.setPadding(dp(8), dp(4), dp(8), dp(4));
-        intervalLabel.setClickable(true);
-        updateIntervalLabel();
-        intervalLabel.setOnClickListener(v -> {
-            intervalSeconds = intervalSeconds >= 5 ? 3 : intervalSeconds + 1;
-            prefs.edit().putInt(KEY_INTERVAL, intervalSeconds).apply();
-            updateIntervalLabel();
-        });
-        box.addView(intervalLabel);
+        TextView shutterBtn = new TextView(this);
+        shutterBtn.setText("Shutter");
+        shutterBtn.setTextColor(0xFFFFFFFF);
+        shutterBtn.setTextSize(11);
+        shutterBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        shutterBtn.setPadding(dp(12), dp(4), dp(12), dp(4));
+        shutterBtn.setBackground(rounded(0xFF2563EB, dp(12), 0));
+        shutterBtn.setClickable(true);
+        shutterBtn.setContentDescription("Shutter: take one picture");
+        shutterBtn.setOnClickListener(v -> onShutterTap());
+        LinearLayout.LayoutParams shutterLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        shutterLp.leftMargin = dp(8);
+        box.addView(shutterBtn, shutterLp);
 
         TextView stop = new TextView(this);
         stop.setText("Stop");
@@ -421,7 +417,10 @@ public class ScreenShareService extends Service {
         stop.setBackground(rounded(0xFFDC2626, dp(12), 0));
         stop.setClickable(true);
         stop.setOnClickListener(v -> stopSelf());
-        box.addView(stop);
+        LinearLayout.LayoutParams stopLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        stopLp.leftMargin = dp(6);
+        box.addView(stop, stopLp);
 
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -440,12 +439,6 @@ public class ScreenShareService extends Service {
         }
     }
 
-    private void updateIntervalLabel() {
-        if (intervalLabel != null) {
-            intervalLabel.setText("Every " + intervalSeconds + " s");
-        }
-    }
-
     private Notification buildNotification() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         NotificationChannel ch = new NotificationChannel(
@@ -458,7 +451,7 @@ public class ScreenShareService extends Service {
         return new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_bubble)
                 .setContentTitle("Sharing screen")
-                .setContentText("Sending still pictures. Buffy is not watching live.")
+                .setContentText("Tap Shutter for one picture. Buffy is not watching live.")
                 .addAction(new Notification.Action.Builder(
                         Icon.createWithResource(this, R.drawable.ic_stat_bubble), "Stop", pi).build())
                 .setOngoing(true)
@@ -483,6 +476,7 @@ public class ScreenShareService extends Service {
     public void onDestroy() {
         started = false;
         sharing = false;
+        shutter.stop();
         shotMode = false;
         if (main != null) main.removeCallbacksAndMessages(null);
         if (preview != null) {
@@ -534,12 +528,6 @@ public class ScreenShareService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return null;
-    }
-
-    private static int clampInterval(int v) {
-        if (v < 3) return 3;
-        if (v > 5) return 5;
-        return v;
     }
 
     private GradientDrawable rounded(int color, float radius, int strokeColor) {

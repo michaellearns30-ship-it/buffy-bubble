@@ -23,6 +23,19 @@ public class NtfyClient {
 
     /** Posts body "Bubble: <text>". Returns true when ntfy accepted it. */
     public boolean publish(String text) {
+        return post("Bubble: " + text, null, null);
+    }
+
+    /**
+     * Wake ping for the "Wake Buffy" button or a sent "check bubble" message.
+     * Same topic and same body shape as a normal ping, with a clear title and high priority
+     * so a Tasker profile can pick it out. Returns true when ntfy accepted it.
+     */
+    public boolean publishWake(String text) {
+        return post("Bubble: " + text, Wake.PING_TITLE, Wake.PING_PRIORITY);
+    }
+
+    private boolean post(String body, String title, String priority) {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(topicUrl).openConnection();
@@ -31,9 +44,11 @@ public class NtfyClient {
             c.setReadTimeout(TIMEOUT_MS);
             c.setDoOutput(true);
             c.setRequestProperty("Content-Type", "text/plain; charset=utf-8");
-            byte[] body = ("Bubble: " + text).getBytes(StandardCharsets.UTF_8);
+            if (title != null) c.setRequestProperty("X-Title", title);
+            if (priority != null) c.setRequestProperty("X-Priority", priority);
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
             try (OutputStream os = c.getOutputStream()) {
-                os.write(body);
+                os.write(bytes);
             }
             int code = c.getResponseCode();
             return code >= 200 && code < 300;

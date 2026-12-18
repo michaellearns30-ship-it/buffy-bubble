@@ -25,6 +25,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * "Delivered" means the message reached the shared vault row. It does not mean Buffy
  * has answered. Buffy's reply is a separate row entry that comes later from the vault.
  *
+ * A text message that is exactly "check bubble" (ignoring case and extra spaces) is a
+ * wake: after the row read-back it sends the wake ping instead of a normal ntfy ping.
+ *
  * File messages (picture, video, file, screen still) are uploaded to Supabase Storage
  * first. The row message then holds the public link and the file facts (name, size, type).
  *
@@ -40,6 +43,13 @@ public final class ChatEngine {
         /** Called after the local list or status changes. scrollToBottom is true after a send. */
         void onChanged(List<Message> messages, Set<String> failedKeys, Set<String> pendingKeys,
                        Map<String, Integer> progress, boolean scrollToBottom);
+
+        /**
+         * Called on the UI thread when a wake message ("check bubble") reached the row.
+         * pingOk is the ntfy wake ping result. It does not change the delivered state.
+         */
+        default void onWakeResult(boolean pingOk) {
+        }
     }
 
     private final SupabaseClient supabase;
@@ -231,11 +241,15 @@ public final class ChatEngine {
             } catch (Exception e) {
                 confirmed = false;
             }
+            boolean wake = Wake.isWakeText(msg.text);
+            boolean pingOk = false;
             if (confirmed) {
                 // ntfy is a wake-up ping only. Its result does not change the delivered state.
-                ntfy.publish(msg.text);
+                pingOk = wake ? ntfy.publishWake(msg.text) : ntfy.publish(msg.text);
             }
             final boolean ok = confirmed;
+            final boolean wakeSent = wake && confirmed;
+            final boolean wakePingOk = pingOk;
             final List<Message> fresh = after;
             ui.post(() -> {
                 if (fresh != null) {
@@ -249,6 +263,9 @@ public final class ChatEngine {
                     failedKeys.add(msg.key());
                 }
                 notifyChanged(false);
+                if (wakeSent && listener != null) {
+                    listener.onWakeResult(wakePingOk);
+                }
             });
         });
     }

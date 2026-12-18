@@ -1,8 +1,10 @@
 package com.buffy.bubble;
 
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.text.InputType;
 import android.view.Gravity;
@@ -12,11 +14,13 @@ import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -30,6 +34,9 @@ public class ChatPanel extends FrameLayout {
         void onRetry(Message message);
 
         void onClose();
+
+        /** action is "pick", "camera", "video", "screen" or "drive". caption is the text box text. */
+        void onAction(String action, String caption);
     }
 
     private static final int C_MIKE = 0xFF2563EB;
@@ -42,6 +49,7 @@ public class ChatPanel extends FrameLayout {
     private static final int C_INPUT = 0xFF1E2731;
     private static final int C_STROKE = 0xFF2A3542;
     private static final int C_ONLINE = 0xFF4ADE80;
+    private static final int C_LINK = 0xFFBFDBFE;
 
     private final Listener listener;
     private final float density;
@@ -133,11 +141,36 @@ public class ChatPanel extends FrameLayout {
         card.addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        // Plain note about limits and screen share.
+        TextView note = new TextView(context);
+        note.setText("Files up to 50 MB. Storage 1 GB total. Screen sends still pictures; Buffy is not watching live.");
+        note.setTextColor(C_MUTED);
+        note.setTextSize(10);
+        note.setPadding(dp(14), dp(2), dp(14), dp(2));
+        card.addView(note, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // Toolbar row
+        HorizontalScrollView bar = new HorizontalScrollView(context);
+        bar.setHorizontalScrollBarEnabled(false);
+        LinearLayout tools = new LinearLayout(context);
+        tools.setOrientation(LinearLayout.HORIZONTAL);
+        tools.setPadding(dp(10), dp(4), dp(10), dp(2));
+        tools.addView(chip("Attach", "pick"));
+        tools.addView(chip("Camera", "camera"));
+        tools.addView(chip("Video", "video"));
+        tools.addView(chip("Screen", "screen"));
+        tools.addView(chip("Drive", "drive"));
+        bar.addView(tools, new HorizontalScrollView.LayoutParams(
+                HorizontalScrollView.LayoutParams.WRAP_CONTENT, HorizontalScrollView.LayoutParams.WRAP_CONTENT));
+        card.addView(bar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         // Input row
         LinearLayout inputRow = new LinearLayout(context);
         inputRow.setOrientation(LinearLayout.HORIZONTAL);
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
-        inputRow.setPadding(dp(10), dp(8), dp(10), dp(10));
+        inputRow.setPadding(dp(10), dp(6), dp(10), dp(10));
 
         input = new EditText(context);
         input.setHint("Message Buffy");
@@ -190,6 +223,31 @@ public class ChatPanel extends FrameLayout {
         addView(card, cardLp);
     }
 
+    private TextView chip(String label, String action) {
+        TextView tv = new TextView(getContext());
+        tv.setText(label);
+        tv.setTextColor(C_TEXT);
+        tv.setTextSize(12);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(11), dp(6), dp(11), dp(6));
+        tv.setBackground(rounded(C_INPUT, dp(14), C_STROKE, 1));
+        tv.setClickable(true);
+        tv.setOnClickListener(v -> listener.onAction(action, captionText()));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = dp(6);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private String captionText() {
+        return input == null ? "" : input.getText().toString().trim();
+    }
+
+    public void clearInput() {
+        if (input != null) input.setText("");
+    }
+
     /**
      * Keyboard inset arrives here when the IME opens or closes. The card bottom margin grows
      * by the keyboard height, so the panel and the text box sit above the keyboard.
@@ -228,7 +286,7 @@ public class ChatPanel extends FrameLayout {
 
     /** Rebuilds the bubbles. Runs on the UI thread. */
     public void render(List<Message> messages, Set<String> failedKeys, Set<String> pendingKeys,
-                       boolean scrollToBottom) {
+                       Map<String, Integer> progress, boolean scrollToBottom) {
         boolean stick = scrollToBottom || isNearBottom();
         list.removeAllViews();
 
@@ -256,7 +314,7 @@ public class ChatPanel extends FrameLayout {
                 wrap.setGravity(mine ? Gravity.END : Gravity.START);
 
                 TextView bubble = new TextView(getContext());
-                bubble.setText(m.text);
+                bubble.setText(m.hasAttachment() ? firstLine(m.text) : m.text);
                 bubble.setTextColor(C_TEXT);
                 bubble.setTextSize(15);
                 bubble.setLineSpacing(0, 1.15f);
@@ -271,6 +329,18 @@ public class ChatPanel extends FrameLayout {
                 wrap.addView(bubble, new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
+                if (m.hasAttachment()) {
+                    TextView file = new TextView(getContext());
+                    file.setText(attachmentLabel(m));
+                    file.setTextColor(C_LINK);
+                    file.setTextSize(11);
+                    file.setPadding(dp(4), dp(3), dp(4), 0);
+                    file.setClickable(true);
+                    file.setOnClickListener(v -> openUrl(m.url));
+                    wrap.addView(file, new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                }
+
                 if (mine) {
                     boolean failed = failedKeys != null && failedKeys.contains(m.key());
                     boolean pending = pendingKeys != null && pendingKeys.contains(m.key());
@@ -283,7 +353,12 @@ public class ChatPanel extends FrameLayout {
                         status.setClickable(true);
                         status.setOnClickListener(v -> listener.onRetry(m));
                     } else if (pending) {
-                        status.setText("Sending\u2026");
+                        Integer pct = progress != null ? progress.get(m.key()) : null;
+                        if (m.hasAttachment()) {
+                            status.setText("Uploading\u2026 " + (pct == null ? 0 : pct) + "%");
+                        } else {
+                            status.setText("Sending\u2026");
+                        }
                         status.setTextColor(C_MUTED);
                     } else {
                         status.setText("Delivered");
@@ -305,6 +380,31 @@ public class ChatPanel extends FrameLayout {
         if (stick) {
             scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
         }
+    }
+
+    private String attachmentLabel(Message m) {
+        String what;
+        if ("screen".equals(m.kind)) what = "Screen picture";
+        else if ("video".equals(m.kind)) what = "Video";
+        else if ("picture".equals(m.kind)) what = "Picture";
+        else what = "File";
+        return what + ": " + m.name + " \u00b7 " + ChatStore.prettySize(m.size)
+                + " \u00b7 " + m.type + " \u00b7 Tap to open";
+    }
+
+    private void openUrl(String url) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(i);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String firstLine(String text) {
+        if (text == null) return "";
+        int nl = text.indexOf('\n');
+        return nl < 0 ? text : text.substring(0, nl);
     }
 
     private boolean isNearBottom() {

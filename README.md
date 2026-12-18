@@ -5,7 +5,7 @@ Tap it and a small dark chat panel opens over what Mike is doing. Messages go to
 shared Supabase row, and Buffy's replies show up without a manual refresh.
 
 - Package: `com.buffy.bubble`
-- Version: `0.1.0`
+- Version: `0.1.1`
 - Min Android: 8.0 (API 26). Built and tested against Android 15 (API 35).
 - Cost: none. No paid services, no AI model or API key inside the app.
 
@@ -17,7 +17,8 @@ shared Supabase row, and Buffy's replies show up without a manual refresh.
    still reach the app under it.
 2. **Chat panel** - tap the bubble to open a dark panel at once with the cached messages.
    Newest messages are at the bottom. Tap outside the panel, tap the X, or press Back to
-   close it. The bubble stays.
+   close it. The bubble stays. When the keyboard opens, the panel reads the keyboard
+   (IME) inset and lifts the chat card above the keyboard, so the text box stays visible.
 3. **Shared thread** - reads and writes one Supabase row:
 
    - URL: `https://tlkvwteyhlplrnszjhqv.supabase.co`
@@ -29,10 +30,19 @@ shared Supabase row, and Buffy's replies show up without a manual refresh.
      `Prefer: resolution=merge-duplicates,return=minimal`
    - Poll: every 7 seconds while the panel is open, every 45 seconds while the bubble is
      closed. A poll only reads the one small row.
-4. **Sending** - a sent message shows "Sent" at once. The app reads the row, adds the new
-   message, saves the merged list, then posts `Bubble: <text>` to
-   `https://ntfy.sh/bloodxcode-vault-9482`. If the save fails, the message shows
-   "Not sent · Retry". Tap Retry to send it again. ntfy is only called after a save works.
+4. **Sending and states** - each message from Mike shows one of three honest states:
+   - **Sending...** - the save is in flight.
+   - **Delivered** - the app saved the row, read it back, and the message is really in it.
+     "Delivered" means the message reached the shared vault row. It does not mean Buffy
+     has answered. Buffy's reply is a separate row entry that comes later from the vault.
+   - **Failed · Tap to retry** - the save failed, the read-back failed, or the message was
+     missing from the row after the write. Tap it to send again. Retry is safe because
+     merge removes duplicates by key.
+
+   The app reads the row, adds the new message, saves the merged list, reads the row back
+   to confirm it, then posts `Bubble: <text>` to `https://ntfy.sh/bloodxcode-vault-9482`.
+   ntfy is a wake-up ping only; its result does not change the delivered state. A message
+   that was still Sending when the app stopped loads as Failed on the next start.
 5. **Buffy's replies** - messages with `"from":"buffy"` in the same row. The app only
    renders them.
 6. **Quick Settings tile** - "Buffy Bubble" tile opens the chat panel (or the setup screen
@@ -45,19 +55,21 @@ app/src/main/java/com/buffy/bubble/
   MainActivity.java       setup screen: permission explanation and on/off buttons
   BubbleService.java      foreground service, overlay windows, polling loop, cache
   BubbleView.java         the draggable chat head (custom view)
-  ChatPanel.java          the dark chat panel (custom view tree)
+  ChatPanel.java          the dark chat panel (custom view tree, lifts on IME inset)
   BubbleTileService.java  Quick Settings tile
-  ChatEngine.java         send / retry / poll logic (pure Java, unit tested)
+  ChatEngine.java         send / delivered / failed / poll logic (pure Java, unit tested)
   ChatStore.java          row JSON, merge, de-dupe, sort (pure Java, unit tested)
+  KeyboardLift.java       bottom margin math for the keyboard inset (pure Java)
   SupabaseClient.java     REST read and upsert (pure Java)
   NtfyClient.java         ntfy POST (pure Java)
   Message.java            one message
 app/src/test/java/com/buffy/bubble/
   ChatStoreTest.java      ordering, de-dupe, row format, cache round trip
-  ChatEngineTest.java     send, Not sent, retry, ntfy, poll against a local fake server
+  ChatEngineTest.java     send, row read-back, Delivered/Failed, retry, ntfy, poll
+  KeyboardLiftTest.java   panel lifts by the simulated keyboard inset
   LiveSupabaseCheck.java  manual live check (run by hand, not part of gradle test)
 keystore/buffy-bubble.jks release signing key (self-signed, sideload only)
-release/                  signed APK checksum for v0.1.0
+release/                  signed APK checksum for v0.1.1
 ```
 
 ## Build
@@ -86,8 +98,10 @@ Unit tests run on the normal JVM with JUnit 4:
 gradle testDebugUnitTest
 ```
 
-19 tests cover: message ordering, de-dupe, row JSON format, cache round trip, send,
-"Not sent" on save failure, retry, ntfy after save, and polling for Buffy replies.
+28 tests cover: message ordering, de-dupe, row JSON format, cache round trip, send,
+Sending -> Delivered only after row read-back, Failed on save failure or missing from the
+row, retry, ntfy after confirmed delivery, polling for Buffy replies, and lifting the
+panel by a simulated keyboard inset.
 
 The live row check is manual and uses the real network. It needs only the four pure-Java
 classes plus the `org.json` jar (the Gradle cache has it after a test run):

@@ -8,16 +8,23 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.PixelFormat;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.provider.Settings;
-import android.util.DisplayMetrics;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import org.json.JSONArray;
@@ -40,6 +47,8 @@ public class BubbleService extends Service implements ChatEngine.Listener {
     public static final String ACTION_STOP = "com.buffy.bubble.action.STOP";
     public static final String ACTION_SEND_ATTACHMENT = "com.buffy.bubble.action.SEND_ATTACHMENT";
     public static final String ACTION_SEND_SCREEN_STILL = "com.buffy.bubble.action.SEND_SCREEN_STILL";
+    public static final String ACTION_SHOT_READY = "com.buffy.bubble.action.SHOT_READY";
+    public static final String ACTION_SHOT_CANCEL = "com.buffy.bubble.action.SHOT_CANCEL";
     public static final String EXTRA_PATH = "path";
     public static final String EXTRA_NAME = "name";
     public static final String EXTRA_MIME = "mime";
@@ -55,8 +64,11 @@ public class BubbleService extends Service implements ChatEngine.Listener {
     private static final String KEY_MESSAGES = "messages_json";
     private static final String KEY_FAILED = "failed_keys";
     private static final String KEY_PENDING = "pending_keys";
-    private static final String KEY_X = "bubble_x";
-    private static final String KEY_Y = "bubble_y";
+    private static final String KEY_SIDE = "dock_side";
+    private static final String KEY_CENTER_Y = "dock_center_y";
+    private static final String KEY_OPACITY = "panel_opacity";
+    private static final String KEY_SEEN_AT = "seen_buffy_at";
+    private static final String KEY_DRAFT = "draft_text";
 
     private static volatile boolean running = false;
 
@@ -69,9 +81,14 @@ public class BubbleService extends Service implements ChatEngine.Listener {
     private WindowManager wm;
     private SharedPreferences prefs;
     private ChatEngine engine;
+    private final BubbleState uiState = new BubbleState();
     private BubbleView bubbleView;
     private WindowManager.LayoutParams bubbleParams;
     private ChatPanel panel;
+    private LinearLayout shotPreview;
+    private String shotPreviewPath;
+    private boolean shotFlow = false;
+    private String shotCaption = "";
 
     private final Runnable pollTask = new Runnable() {
         @Override
@@ -101,6 +118,8 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         engine.loadCached(ChatStore.parseMessagesJson(prefs.getString(KEY_MESSAGES, "[]")),
                 cachedFailed, cachedPending);
         engine.setListener(this);
+        uiState.setSeenBuffyAt(prefs.getString(KEY_SEEN_AT, ""));
+        uiState.setDraft(prefs.getString(KEY_DRAFT, ""));
         // Pending messages from a stopped process are now loaded as failed. Clear the old list.
         if (!cachedPending.isEmpty()) {
             prefs.edit().putString(KEY_PENDING, "[]").apply();
@@ -124,16 +143,23 @@ public class BubbleService extends Service implements ChatEngine.Listener {
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (bubbleView == null) {
+        String action = intent == null ? null : intent.getAction();
+        if (bubbleView == null && !shotFlow && !ACTION_SHOT_READY.equals(action)
+                && !ACTION_SHOT_CANCEL.equals(action)) {
             addBubble();
         }
         if (intent != null) {
-            String action = intent.getAction();
-            if (ACTION_SEND_ATTACHMENT.equals(action) || ACTION_SEND_SCREEN_STILL.equals(action)) {
-                handleAttachment(action, intent);
-            }
-            if (ACTION_OPEN_PANEL.equals(action)) {
-                openPanel();
+            if (ACTION_SHOT_CANCEL.equals(action)) {
+                cancelShot("Screenshot cancelled.");
+            } else if (ACTION_SHOT_READY.equals(action)) {
+                onShotReady(intent.getStringExtra(EXTRA_PATH));
+            } else {
+                if (ACTION_SEND_ATTACHMENT.equals(action) || ACTION_SEND_SCREEN_STILL.equals(action)) {
+                    handleAttachment(action, intent);
+                }
+                if (ACTION_OPEN_PANEL.equals(action)) {
+                    openPanel();
+                }
             }
         }
         return START_STICKY;
@@ -143,8 +169,10 @@ public class BubbleService extends Service implements ChatEngine.Listener {
     public void onDestroy() {
         running = false;
         if (main != null) main.removeCallbacksAndMessages(null);
-        closePanel();
+        hidePanelWindow();
+        removeShotPreview(true);
         if (bubbleView != null) {
+            bubbleView.cancelAnimator();
             try {
                 wm.removeView(bubbleView);
             } catch (Exception ignored) {
@@ -187,50 +215,84 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         }
     }
 
+    /** Adds the bubble as a side tab: the resting state after a panel closes. */
     private void addBubble() {
-        if (!Settings.canDrawOverlays(this)) return;
+        if (bubbleView != null || !Settings.canDrawOverlays(this)) return;
         int size = dp(BubbleView.SIZE_DP);
+        int tabW = dp(BubbleView.TAB_W_DP);
         bubbleParams = new WindowManager.LayoutParams(
-                size, size,
+                tabW, size,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
         bubbleParams.gravity = Gravity.TOP | Gravity.START;
-        DisplayMetrics dm = getResources().getDisplayMetrics();
-        bubbleParams.x = prefs.getInt(KEY_X, dm.widthPixels - size - dp(8));
-        bubbleParams.y = prefs.getInt(KEY_Y, dm.heightPixels / 2);
 
-        bubbleView = new BubbleView(this, wm, bubbleParams, new BubbleView.Listener() {
+        BubbleView v = new BubbleView(this, wm, bubbleParams, new BubbleView.Listener() {
             @Override
             public void onTap() {
                 openPanel();
             }
 
             @Override
-            public void onMoved(int x, int y) {
-                prefs.edit().putInt(KEY_X, x).putInt(KEY_Y, y).apply();
+            public void onMoved(int side, int centerY) {
+                prefs.edit().putInt(KEY_SIDE, side).putInt(KEY_CENTER_Y, centerY).apply();
             }
         });
         try {
-            wm.addView(bubbleView, bubbleParams);
-            bubbleView.clampPosition();
+            wm.addView(v, bubbleParams);
+            bubbleView = v;
+            v.restore(prefs.getInt(KEY_SIDE, BubbleView.SIDE_RIGHT), prefs.getInt(KEY_CENTER_Y, -1));
         } catch (Exception e) {
             bubbleView = null;
             stopSelf();
+            return;
         }
+        updateBadge();
     }
 
+    private void updateBadge() {
+        if (bubbleView == null || engine == null) return;
+        bubbleView.setBadgeCount(uiState.badgeCount(engine.messages(), engine.pendingKeys(), engine.failedKeys()));
+    }
+
+    private void persistSeen() {
+        prefs.edit().putString(KEY_SEEN_AT, uiState.seenBuffyAt()).apply();
+    }
+
+    private void persistDraft() {
+        prefs.edit().putString(KEY_DRAFT, uiState.draft()).apply();
+    }
+
+    /** Opens the panel. When the bubble is docked as a tab, it slides out first. */
     private void openPanel() {
         if (panel != null) {
             panel.requestFocus();
             return;
         }
+        if (shotFlow) return;
         if (!Settings.canDrawOverlays(this)) return;
+        if (bubbleView != null && bubbleView.isDocked()) {
+            bubbleView.expand(this::showPanel);
+        } else {
+            showPanel();
+        }
+    }
+
+    private void showPanel() {
+        if (panel != null || shotFlow) return;
+        if (!Settings.canDrawOverlays(this)) return;
+
+        final int opacity = BubbleState.clampOpacity(prefs.getInt(KEY_OPACITY, BubbleState.DEFAULT_OPACITY));
+        uiState.openPanel(engine.messages());
+        persistSeen();
+        updateBadge();
 
         ChatPanel.Listener l = new ChatPanel.Listener() {
             @Override
             public void onSend(String text) {
+                uiState.clearDraft();
+                persistDraft();
                 engine.send(text);
             }
 
@@ -245,12 +307,31 @@ public class BubbleService extends Service implements ChatEngine.Listener {
             }
 
             @Override
+            public void onMinimize(String draft) {
+                minimizePanel(draft);
+            }
+
+            @Override
+            public void onFocusLost() {
+                if (panel != null) minimizePanel(panel.inputText());
+            }
+
+            @Override
             public void onAction(String action, String caption) {
-                openAction(action, caption);
+                if ("shot".equals(action)) {
+                    startScreenshot(caption);
+                } else {
+                    openAction(action, caption);
+                }
+            }
+
+            @Override
+            public void onOpacity(int percent) {
+                prefs.edit().putInt(KEY_OPACITY, BubbleState.clampOpacity(percent)).apply();
             }
         };
 
-        ChatPanel p = new ChatPanel(this, l, statusBarHeight());
+        ChatPanel p = new ChatPanel(this, l, statusBarHeight(), opacity, uiState.draft());
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -279,7 +360,8 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         schedulePoll(POLL_OPEN_MS);
     }
 
-    private void closePanel() {
+    /** Removes the panel window only. The bubble and the service stay alive. */
+    private void hidePanelWindow() {
         if (panel == null) return;
         ChatPanel old = panel;
         panel = null;
@@ -297,6 +379,30 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         schedulePoll(POLL_CLOSED_MS);
     }
 
+    /** Close: hides the panel to the side tab and drops the unsent text. */
+    private void closePanel() {
+        if (panel == null) return;
+        uiState.close();
+        persistDraft();
+        hidePanelWindow();
+        dockBubble();
+        updateBadge();
+    }
+
+    /** Minimize (or Home/Recents): hides the panel to the side tab and keeps the draft. */
+    private void minimizePanel(String draft) {
+        if (panel == null) return;
+        uiState.minimize(draft);
+        persistDraft();
+        hidePanelWindow();
+        dockBubble();
+        updateBadge();
+    }
+
+    private void dockBubble() {
+        if (bubbleView != null) bubbleView.dock();
+    }
+
     private void schedulePoll(long delayMs) {
         if (!running || main == null || engine == null) return;
         main.removeCallbacks(pollTask);
@@ -312,8 +418,11 @@ public class BubbleService extends Service implements ChatEngine.Listener {
                 .putString(KEY_PENDING, new JSONArray(pendingKeys).toString())
                 .apply();
         if (panel != null) {
+            uiState.markSeen(messages);
+            persistSeen();
             panel.render(messages, failedKeys, pendingKeys, progress, scrollToBottom);
         }
+        updateBadge();
     }
 
     private void handleAttachment(String action, Intent intent) {
@@ -335,9 +444,14 @@ public class BubbleService extends Service implements ChatEngine.Listener {
         if (!ok) {
             file.delete();
             Toast.makeText(this, "File is too big. Limit is 50 MB per file.", Toast.LENGTH_LONG).show();
-        } else if (panel != null) {
-            panel.clearInput();
+        } else {
+            if (panel != null) panel.clearInput();
+            if (caption != null && !caption.isEmpty() && caption.equals(uiState.draft().trim())) {
+                uiState.clearDraft();
+                persistDraft();
+            }
         }
+        updateBadge();
     }
 
     private void openAction(String action, String caption) {
@@ -349,6 +463,248 @@ public class BubbleService extends Service implements ChatEngine.Listener {
             startActivity(i);
         } catch (Exception e) {
             Toast.makeText(this, "Could not open that action.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    // ---- Screenshot: hide everything, ask Android, take one picture, show Send / Retake / Cancel ----
+
+    private void startScreenshot(String caption) {
+        if (shotFlow) return;
+        if (ScreenShareService.isSharing()) {
+            Toast.makeText(this, "Stop screen share first, then take a screenshot.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String draftText = panel != null ? panel.inputText() : caption;
+        uiState.minimize(draftText == null ? "" : draftText);
+        persistDraft();
+        hidePanelWindow();
+        beginShot(caption == null ? "" : caption.trim());
+    }
+
+    private void beginShot(String caption) {
+        shotFlow = true;
+        shotCaption = caption == null ? "" : caption;
+        removeBubbleForShot();
+        updateBadge();
+        if (main != null) main.postDelayed(this::launchShotPicker, 180L);
+    }
+
+    /** Removes the bubble window from the screen completely (not just transparent). */
+    private void removeBubbleForShot() {
+        if (bubbleView == null) return;
+        bubbleView.cancelAnimator();
+        try {
+            wm.removeView(bubbleView);
+        } catch (Exception ignored) {
+        }
+        bubbleView = null;
+    }
+
+    private void launchShotPicker() {
+        if (!shotFlow) return;
+        Intent i = new Intent(this, PickerActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+                .putExtra(PickerActivity.EXTRA_MODE, "shot");
+        try {
+            startActivity(i);
+        } catch (Exception e) {
+            cancelShot("Could not start the screenshot.");
+        }
+    }
+
+    private void onShotReady(String path) {
+        if (path == null || path.isEmpty()) {
+            cancelShot("Screenshot failed. Try again.");
+            return;
+        }
+        File f = new File(path);
+        if (!f.exists() || f.length() <= 0) {
+            f.delete();
+            cancelShot("Screenshot failed. Try again.");
+            return;
+        }
+        shotFlow = false;
+        if (bubbleView == null) addBubble();
+        showShotPreview(path);
+    }
+
+    private void cancelShot(String message) {
+        shotFlow = false;
+        removeShotPreview(true);
+        shotCaption = "";
+        if (bubbleView == null) addBubble();
+        if (message != null && !message.isEmpty()) {
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+        }
+        updateBadge();
+    }
+
+    private void removeShotPreview(boolean deleteFile) {
+        if (shotPreview != null) {
+            try {
+                wm.removeView(shotPreview);
+            } catch (Exception ignored) {
+            }
+            shotPreview = null;
+        }
+        if (shotPreviewPath != null) {
+            if (deleteFile) new File(shotPreviewPath).delete();
+            shotPreviewPath = null;
+        }
+    }
+
+    private void showShotPreview(String path) {
+        removeShotPreview(true);
+        if (!Settings.canDrawOverlays(this)) {
+            new File(path).delete();
+            return;
+        }
+        Bitmap thumb = decodeThumb(path, dp(300));
+        if (thumb == null) {
+            new File(path).delete();
+            Toast.makeText(this, "Screenshot failed. Try again.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        shotPreviewPath = path;
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(12), dp(10), dp(12), dp(10));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xF2151B22);
+        bg.setCornerRadius(dp(18));
+        bg.setStroke(dp(1), 0xFF2A3542);
+        card.setBackground(bg);
+
+        TextView title = new TextView(this);
+        title.setText("Screenshot");
+        title.setTextColor(0xFFF1F5F9);
+        title.setTextSize(14);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(title);
+
+        ImageView image = new ImageView(this);
+        image.setImageBitmap(thumb);
+        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        image.setBackgroundColor(0xFF0B0F14);
+        LinearLayout.LayoutParams imgLp = new LinearLayout.LayoutParams(dp(220), dp(230));
+        imgLp.topMargin = dp(6);
+        card.addView(image, imgLp);
+
+        String cap = shotCaption == null ? "" : shotCaption.trim();
+        if (!cap.isEmpty()) {
+            TextView c = new TextView(this);
+            c.setText("Caption: " + cap);
+            c.setTextColor(0xFF93A3B5);
+            c.setTextSize(11);
+            c.setMaxLines(2);
+            c.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(220), LinearLayout.LayoutParams.WRAP_CONTENT);
+            clp.topMargin = dp(4);
+            card.addView(c, clp);
+        }
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView send = shotButton("Send", 0xFF2563EB, 0xFFFFFFFF, true);
+        send.setOnClickListener(v -> sendShot());
+        TextView retake = shotButton("Retake", 0xFF1E2731, 0xFFF1F5F9, false);
+        retake.setOnClickListener(v -> retakeShot());
+        TextView cancel = shotButton("Cancel", 0x00000000, 0xFFFCA5A5, false);
+        cancel.setOnClickListener(v -> cancelShot("Screenshot cancelled."));
+        row.addView(send);
+        row.addView(retake);
+        row.addView(cancel);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rowLp.topMargin = dp(8);
+        card.addView(row, rowLp);
+
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.TOP | Gravity.END;
+        lp.x = dp(44);
+        int top = statusBarHeight() + dp(8);
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int center = bubbleView != null ? bubbleView.centerY() : top + dp(120);
+        int y = center - dp(150);
+        int maxY = Math.max(top, screenH - dp(380));
+        lp.y = Math.max(top, Math.min(y, maxY));
+        try {
+            wm.addView(card, lp);
+            shotPreview = card;
+        } catch (Exception e) {
+            new File(path).delete();
+            shotPreview = null;
+            shotPreviewPath = null;
+        }
+    }
+
+    private TextView shotButton(String label, int bgColor, int textColor, boolean bold) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(textColor);
+        tv.setTextSize(13);
+        if (bold) tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(16), dp(9), dp(16), dp(9));
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(bgColor);
+        g.setCornerRadius(dp(16));
+        if (!bold && bgColor != 0) g.setStroke(dp(1), 0xFF2A3542);
+        tv.setBackground(g);
+        tv.setClickable(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = dp(6);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private void sendShot() {
+        final String path = shotPreviewPath;
+        final String caption = shotCaption == null ? "" : shotCaption.trim();
+        removeShotPreview(false);
+        shotCaption = "";
+        uiState.clearDraft();
+        persistDraft();
+        if (path == null) return;
+        File f = new File(path);
+        boolean ok = engine.sendAttachment(f, "picture", "image/jpeg", f.getName(), caption);
+        if (!ok) {
+            f.delete();
+            Toast.makeText(this, "Could not send the screenshot.", Toast.LENGTH_SHORT).show();
+        }
+        updateBadge();
+        schedulePoll(POLL_CLOSED_MS);
+    }
+
+    private void retakeShot() {
+        String caption = shotCaption;
+        removeShotPreview(true);
+        beginShot(caption);
+    }
+
+    private Bitmap decodeThumb(String path, int maxPx) {
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, bounds);
+            int big = Math.max(bounds.outWidth, bounds.outHeight);
+            if (big <= 0) return null;
+            int sample = 1;
+            while (big / sample > maxPx) sample *= 2;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            return BitmapFactory.decodeFile(path, opts);
+        } catch (Exception e) {
+            return null;
         }
     }
 

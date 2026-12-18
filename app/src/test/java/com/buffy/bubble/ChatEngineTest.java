@@ -11,9 +11,12 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -31,15 +34,16 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 
 /**
- * Runs the real ChatEngine + SupabaseClient + NtfyClient against a local fake HTTP server.
- * This checks the save, read-back confirmation, failure, retry, ntfy and poll logic
- * without touching the real row.
+ * Runs the real ChatEngine + SupabaseClient + StorageClient + NtfyClient against a local
+ * fake HTTP server. This checks save, row read-back, uploads, progress, failure, retry,
+ * ntfy and poll logic without touching the real row or the real bucket.
  */
 public class ChatEngineTest {
 
     private FakeServer server;
     private SupabaseClient supabase;
     private NtfyClient ntfy;
+    private StorageClient storage;
     private ChatEngine engine;
     private final Executor direct = Runnable::run;
     private final ChatEngine.Ui directUi = Runnable::run;
@@ -50,23 +54,46 @@ public class ChatEngineTest {
     private volatile boolean dropWrites = false;
     private volatile boolean failNtfy = false;
     private volatile boolean failReadAfterWrite = false;
+    private volatile boolean failUploads = false;
     private volatile boolean wroteOnce = false;
     private volatile int getCount = 0;
+    private volatile int uploadCount = 0;
     private volatile String lastPrefer = null;
     private volatile String lastQuery = null;
     private volatile String lastWriteQuery = null;
+    private volatile String lastUploadPath = null;
+    private volatile String lastUploadType = null;
+    private volatile String lastUploadKey = null;
+    private volatile String lastUploadBody = null;
 
     private List<Message> lastMessages = new ArrayList<>();
     private Set<String> lastFailed = new LinkedHashSet<>();
     private Set<String> lastPending = new LinkedHashSet<>();
+    private Map<String, Integer> lastProgress = new HashMap<>();
     private int changeCount = 0;
     private boolean lastScrollFlag = false;
     private boolean anyScrollFlag = false;
     private boolean sawPending = false;
+    private boolean sawUploadProgress = false;
 
     @Before
     public void setUp() throws Exception {
         server = new FakeServer((method, path, query, headers, body) -> {
+            if (path.startsWith("/storage/v1/object/buffy-bubble/")) {
+                if (!"POST".equals(method)) {
+                    return new FakeServer.Resp(405, "{\"message\":\"method not allowed\"}");
+                }
+                lastUploadPath = path;
+                lastUploadType = headers.get("content-type");
+                lastUploadKey = headers.get("apikey");
+                lastUploadBody = body;
+                uploadCount++;
+                if (failUploads) {
+                    return new FakeServer.Resp(400,
+                            "{\"statusCode\":\"404\",\"error\":\"Bucket not found\"}");
+                }
+                return new FakeServer.Resp(200, "{\"Key\":\"ok\"}");
+            }
             if (path.equals("/rest/v1/workshop_ledger")) {
                 lastQuery = query;
                 if ("GET".equals(method)) {
@@ -121,13 +148,18 @@ public class ChatEngineTest {
 
         supabase = new SupabaseClient("http://127.0.0.1:" + server.port(), "test-key", "buffy-bubble");
         ntfy = new NtfyClient("http://127.0.0.1:" + server.port() + "/ntfy");
+        storage = new StorageClient("http://127.0.0.1:" + server.port(), "test-key", "buffy-bubble");
 
-        engine = new ChatEngine(supabase, ntfy, direct, directUi);
-        engine.setListener((messages, failedKeys, pendingKeys, scrollToBottom) -> {
+        engine = new ChatEngine(supabase, ntfy, storage, direct, directUi);
+        engine.setListener((messages, failedKeys, pendingKeys, progress, scrollToBottom) -> {
             lastMessages = new ArrayList<>(messages);
             lastFailed = new LinkedHashSet<>(failedKeys);
             lastPending = new LinkedHashSet<>(pendingKeys);
+            lastProgress = new HashMap<>(progress);
             if (!pendingKeys.isEmpty()) sawPending = true;
+            for (Integer pct : progress.values()) {
+                if (pct != null && pct > 0) sawUploadProgress = true;
+            }
             lastScrollFlag = scrollToBottom;
             if (scrollToBottom) anyScrollFlag = true;
             changeCount++;
@@ -138,6 +170,8 @@ public class ChatEngineTest {
     public void tearDown() {
         if (server != null) server.close();
     }
+
+    // ---- Text messages ----
 
     @Test
     public void sendShowsSendingThenDeliveredAfterRowReadBack() {
@@ -158,6 +192,7 @@ public class ChatEngineTest {
         assertEquals("one read before save plus one read-back", 2, getCount);
         assertTrue(lastPrefer.contains("resolution=merge-duplicates"));
         assertTrue(lastWriteQuery.contains("on_conflict=id"));
+        assertEquals(0, uploadCount);
     }
 
     @Test
@@ -236,10 +271,10 @@ public class ChatEngineTest {
     @Test
     public void pendingIsVisibleUntilTheSaveAndReadBackFinish() {
         QueueExecutor queue = new QueueExecutor();
-        ChatEngine gated = new ChatEngine(supabase, ntfy, queue, directUi);
+        ChatEngine gated = new ChatEngine(supabase, ntfy, storage, queue, directUi);
         List<Set<String>> pendingSeen = new ArrayList<>();
         List<Set<String>> failedSeen = new ArrayList<>();
-        gated.setListener((messages, failedKeys, pendingKeys, scrollToBottom) -> {
+        gated.setListener((messages, failedKeys, pendingKeys, progress, scrollToBottom) -> {
             pendingSeen.add(new LinkedHashSet<>(pendingKeys));
             failedSeen.add(new LinkedHashSet<>(failedKeys));
         });
@@ -263,6 +298,161 @@ public class ChatEngineTest {
         assertTrue(pendingSeen.get(1).isEmpty());
         assertTrue(failedSeen.get(1).isEmpty());
     }
+
+    // ---- File messages ----
+
+    @Test
+    public void attachmentUploadsThenSavesRowWithLinkAndFacts() throws Exception {
+        File tmp = tempFile(".jpg", "jpegdata");
+        assertTrue(engine.sendAttachment(tmp, "picture", "image/jpeg", "my photo.jpg", "Look at this"));
+
+        assertEquals(1, lastMessages.size());
+        Message m = lastMessages.get(0);
+        assertTrue(m.hasAttachment());
+        assertTrue(m.url.startsWith("http://127.0.0.1:" + server.port()
+                + "/storage/v1/object/public/buffy-bubble/pictures/"));
+        assertTrue(m.url.endsWith(".jpg"));
+        assertEquals("my photo.jpg", m.name);
+        assertEquals(8L, m.size);
+        assertEquals("image/jpeg", m.type);
+        assertEquals("picture", m.kind);
+        assertEquals("Look at this", firstLine(m.text));
+        assertTrue(m.text.contains("my photo.jpg"));
+        assertTrue(m.text.contains("image/jpeg"));
+        assertTrue(m.text.contains("8 B"));
+        assertTrue("message text must say where the file is", m.text.contains(m.url));
+
+        assertEquals("upload must go to Storage POST", 1, uploadCount);
+        assertTrue(lastUploadPath.startsWith("/storage/v1/object/buffy-bubble/pictures/"));
+        assertEquals("image/jpeg", lastUploadType);
+        assertEquals("test-key", lastUploadKey);
+        assertEquals("jpegdata", lastUploadBody);
+
+        assertEquals(1, row.size());
+        assertEquals("row must keep url, name, size, type and kind", m, row.get(0));
+        assertEquals(m.url, row.get(0).url);
+        assertEquals(8L, row.get(0).size);
+        assertTrue(lastFailed.isEmpty());
+        assertTrue(lastPending.isEmpty());
+        assertTrue(lastProgress.isEmpty());
+        assertTrue("upload progress must be reported", sawUploadProgress);
+
+        assertEquals(1, ntfyBodies.size());
+        assertTrue(ntfyBodies.get(0).contains("Look at this"));
+        assertTrue(ntfyBodies.get(0).contains(m.url));
+        assertFalse("temp copy must be deleted after delivery", tmp.exists());
+    }
+
+    @Test
+    public void attachmentUploadFailureShowsFailedAndRetryUploads() throws Exception {
+        failUploads = true;
+        File tmp = tempFile(".mp4", "videodata");
+        assertTrue(engine.sendAttachment(tmp, "video", "video/mp4", "clip.mp4", ""));
+
+        assertEquals(1, lastFailed.size());
+        assertTrue(lastPending.isEmpty());
+        assertEquals(0, row.size());
+        assertEquals(0, ntfyBodies.size());
+        assertEquals(1, uploadCount);
+        assertTrue("file must be kept for retry", tmp.exists());
+        assertEquals("Video sent", firstLine(lastMessages.get(0).text));
+
+        failUploads = false;
+        sawUploadProgress = false;
+        engine.retry(lastMessages.get(0));
+
+        assertTrue(lastFailed.isEmpty());
+        assertTrue(lastPending.isEmpty());
+        assertEquals(2, uploadCount);
+        assertEquals(1, row.size());
+        assertEquals("clip.mp4", row.get(0).name);
+        assertEquals("video", row.get(0).kind);
+        assertEquals(1, ntfyBodies.size());
+        assertTrue("progress must show on retry too", sawUploadProgress);
+        assertFalse(tmp.exists());
+    }
+
+    @Test
+    public void rowSaveFailureAfterUploadRetriesWithoutUploadingAgain() throws Exception {
+        failWrites = true;
+        File tmp = tempFile(".jpg", "jpegdata");
+        assertTrue(engine.sendAttachment(tmp, "picture", "image/jpeg", "pic.jpg", ""));
+
+        assertEquals(1, uploadCount);
+        assertEquals(1, lastFailed.size());
+        assertTrue(tmp.exists());
+        assertEquals(0, row.size());
+
+        failWrites = false;
+        engine.retry(lastMessages.get(0));
+
+        assertEquals("retry must not upload the same file twice", 1, uploadCount);
+        assertTrue(lastFailed.isEmpty());
+        assertTrue(lastPending.isEmpty());
+        assertEquals(1, row.size());
+        assertEquals("pic.jpg", row.get(0).name);
+        assertFalse(tmp.exists());
+    }
+
+    @Test
+    public void tooBigAttachmentIsRejectedBeforeAnyNetworkCall() throws Exception {
+        File big = File.createTempFile("buffy-big", ".bin");
+        try (RandomAccessFile raf = new RandomAccessFile(big, "rw")) {
+            raf.setLength(ChatStore.MAX_FILE_BYTES + 1L);
+        }
+        assertFalse(engine.sendAttachment(big, "file", "application/octet-stream", "big.bin", ""));
+
+        assertEquals(0, engine.messages().size());
+        assertEquals(0, uploadCount);
+        assertEquals(0, getCount);
+        assertEquals(0, changeCount);
+        assertTrue(big.exists());
+        big.delete();
+    }
+
+    @Test
+    public void screenStillMessageSaysScreenPictureSentAndWhereItIs() throws Exception {
+        File tmp = tempFile(".jpg", "jpegdata");
+        assertTrue(engine.sendAttachment(tmp, "screen", "image/jpeg", "screen-123.jpg", "ignored caption"));
+
+        Message m = lastMessages.get(0);
+        assertEquals("Screen picture sent", firstLine(m.text));
+        assertTrue(m.text.contains("screen-123.jpg"));
+        assertTrue(m.text.contains("image/jpeg"));
+        assertTrue(m.text.contains(m.url));
+        assertEquals("screen", m.kind);
+        assertTrue(lastUploadPath.contains("/buffy-bubble/screen/screen-"));
+        assertEquals(1, row.size());
+        assertEquals("screen", row.get(0).kind);
+        assertTrue(lastFailed.isEmpty());
+    }
+
+    @Test
+    public void laterScreenStillsSkipTheNtfyPingSoBuffyIsNotFlooded() throws Exception {
+        File first = tempFile(".jpg", "one");
+        File second = tempFile(".jpg", "two");
+        assertTrue(engine.sendAttachment(first, "screen", "image/jpeg", "screen-1.jpg", "", true));
+        assertTrue(engine.sendAttachment(second, "screen", "image/jpeg", "screen-2.jpg", "", false));
+
+        assertEquals(2, row.size());
+        assertEquals("both stills must reach the row", 2, engine.messages().size());
+        assertEquals("only the first still pings ntfy", 1, ntfyBodies.size());
+        assertTrue(lastFailed.isEmpty());
+        assertTrue(lastPending.isEmpty());
+    }
+
+    @Test
+    public void missingOrEmptyFileIsRejected() throws Exception {
+        File missing = new File(System.getProperty("java.io.tmpdir"), "buffy-no-such-file-" + System.nanoTime());
+        assertFalse(engine.sendAttachment(missing, "file", "text/plain", "x.txt", ""));
+        File empty = tempFile(".txt", "");
+        assertFalse(engine.sendAttachment(empty, "file", "text/plain", "empty.txt", ""));
+        assertEquals(0, engine.messages().size());
+        assertEquals(0, uploadCount);
+        empty.delete();
+    }
+
+    // ---- Poll and cache ----
 
     @Test
     public void pollAddsBuffyRepliesAndKeepsOrder() {
@@ -323,8 +513,27 @@ public class ChatEngineTest {
     }
 
     @Test
+    public void pollReadsAttachmentMessagesFromBuffyOrRow() {
+        String url = "https://example.test/storage/v1/object/public/buffy-bubble/pictures/p.jpg";
+        row = new ArrayList<>(Collections.singletonList(
+                new Message("mike", "old picture\np.jpg (image/jpeg, 10 B)\n" + url,
+                        "2026-12-18T10:00:00.000Z", url, "p.jpg", 10L, "image/jpeg", "picture")));
+
+        engine.poll();
+
+        assertEquals(1, engine.messages().size());
+        Message m = engine.messages().get(0);
+        assertTrue(m.hasAttachment());
+        assertEquals(url, m.url);
+        assertEquals("p.jpg", m.name);
+        assertEquals(10L, m.size);
+        assertEquals("image/jpeg", m.type);
+        assertEquals("picture", m.kind);
+    }
+
+    @Test
     public void cachedMessagesLoadWithoutNetwork() {
-        ChatEngine offline = new ChatEngine(supabase, ntfy, direct, directUi);
+        ChatEngine offline = new ChatEngine(supabase, ntfy, storage, direct, directUi);
         Message cached = new Message("buffy", "from cache", "2026-12-18T09:00:00.000Z");
         offline.loadCached(Collections.singletonList(cached), Collections.singleton(cached.key()),
                 Collections.<String>emptySet());
@@ -338,7 +547,7 @@ public class ChatEngineTest {
 
     @Test
     public void cachedPendingMessageLoadsAsFailedSoRetryIsPossible() {
-        ChatEngine offline = new ChatEngine(supabase, ntfy, direct, directUi);
+        ChatEngine offline = new ChatEngine(supabase, ntfy, storage, direct, directUi);
         Message pending = new Message("mike", "was sending", "2026-12-18T09:00:00.000Z");
         offline.loadCached(Collections.singletonList(pending), Collections.<String>emptySet(),
                 Collections.singleton(pending.key()));
@@ -355,6 +564,30 @@ public class ChatEngineTest {
         assertEquals(0, engine.messages().size());
         assertEquals(0, row.size());
         assertEquals(0, changeCount);
+    }
+
+    @Test
+    public void fileTypeHelpers() {
+        assertEquals("jpg", ChatEngine.extensionOf("Holiday Photo.JPG"));
+        assertEquals("", ChatEngine.extensionOf("noext"));
+        assertEquals("image/jpeg", ChatEngine.guessMime("a.jpg"));
+        assertEquals("video/mp4", ChatEngine.guessMime("clip.mp4"));
+        assertEquals("application/pdf", ChatEngine.guessMime("doc.pdf"));
+        assertEquals("application/octet-stream", ChatEngine.guessMime("data.xyz"));
+    }
+
+    private static String firstLine(String text) {
+        int nl = text.indexOf('\n');
+        return nl < 0 ? text : text.substring(0, nl);
+    }
+
+    private static File tempFile(String suffix, String content) throws IOException {
+        File f = File.createTempFile("buffy-test", suffix);
+        try (FileOutputStream os = new FileOutputStream(f)) {
+            if (!content.isEmpty()) os.write(content.getBytes(StandardCharsets.UTF_8));
+        }
+        f.deleteOnExit();
+        return f;
     }
 
     /** Executor that holds runnables until the test runs them. */

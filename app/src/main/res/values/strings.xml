@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Buffy Bubble</string>
+    <string name="tile_label">Buffy Bubble</string>
+    <string name="title">Buffy Bubble</string>
+    <string name="subtitle">A small chat bubble that floats over any app.</string>
+    <string name="how_it_works">Hi Mike.\n\nBuffy Bubble puts a small blue bubble on top of other apps. Tap it to open a chat with Buffy. Tap outside the chat or press Back to close it. The bubble stays.\n\nAndroid needs one permission for this: Display over other apps. It lets the bubble draw on top of other apps. This app does not read or record your screen. It only shows the bubble and your chat with Buffy.\n\n1. Tap "Allow display over other apps".\n2. Find Buffy Bubble and turn it on.\n3. Come back and tap "Turn on bubble".\n\nOn a OnePlus phone: Settings &gt; Apps &gt; Special app access &gt; Display over other apps &gt; Buffy Bubble &gt; Allow.</string>
+    <string name="allow_permission">Allow display over other apps</string>
+    <string name="permission_on">Permission is on</string>
+    <string name="turn_on">Turn on bubble</string>
+    <string name="bubble_on">Bubble is on</string>
+    <string name="open_chat">Open chat</string>
+    <string name="turn_off">Turn off bubble</string>
+    <string name="footer">Package: com.buffy.bubble. Messages go to your Buffy thread. No AI runs inside this app.</string>
+    <string name="channel_name">Bubble</string>
+    <string name="channel_desc">Keeps the Buffy Bubble on screen.</string>
+    <string name="notification_title">Buffy Bubble is on</string>
+    <string name="notification_text">Tap the bubble to chat. Tap here to open the chat.</string>
+    <string name="status_need_permission">Step 1: allow display over other apps.</string>
+    <string name="status_need_bubble">Step 2: turn on the bubble.</string>
+    <string name="status_ready">Bubble is on. Open any app and tap the blue bubble.</string>
+</resources>

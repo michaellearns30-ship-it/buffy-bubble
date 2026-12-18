@@ -1,5 +1,7 @@
 package com.buffy.bubble;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.ColorStateList;
@@ -8,6 +10,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -20,8 +23,10 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -49,6 +54,15 @@ public class ChatPanel extends FrameLayout {
         void onAction(String action, String caption);
 
         void onOpacity(int percent);
+
+        /** Set or remove a reaction on a message (kept on this phone). */
+        void onReact(Message message, String emoji);
+
+        /** Add or remove a star on a message (kept on this phone). */
+        void onStar(Message message);
+
+        /** Hide a message on this phone only. The vault row is not changed. */
+        void onHide(Message message);
     }
 
     private static final int C_MIKE = 0xFF2563EB;
@@ -71,19 +85,26 @@ public class ChatPanel extends FrameLayout {
     private final LinearLayout card;
     private final FrameLayout.LayoutParams cardLp;
     private final int baseBottomMargin;
-    private final int topInsetPx;
+    private final int statusBarPx;
+    private int topInsetPx;
     private final List<TextView> chips = new ArrayList<>();
     private LinearLayout opacityRow;
     private TextView opacityLabel;
     private SeekBar opacitySeek;
     private int opacity;
     private boolean everFocused;
+    private MessageMarks marks = new MessageMarks();
+    private List<Message> lastMessages = Collections.emptyList();
+    private Set<String> lastFailed = Collections.emptySet();
+    private Set<String> lastPending = Collections.emptySet();
+    private View menuLayer;
 
     public ChatPanel(Context context, Listener listener, int statusBarHeightPx, int opacityPercent,
                      String draft) {
         super(context);
         this.listener = listener;
         this.density = context.getResources().getDisplayMetrics().density;
+        this.statusBarPx = statusBarHeightPx;
         this.topInsetPx = statusBarHeightPx + dp(34);
         this.baseBottomMargin = dp(10);
         this.opacity = BubbleState.clampOpacity(opacityPercent);
@@ -101,7 +122,7 @@ public class ChatPanel extends FrameLayout {
         card.setBackground(cardBackground());
         card.setClipToOutline(true);
 
-        // Header: title, then Screenshot, Minimize and Close.
+        // Header: title, then Starred list, Screenshot, Minimize and Close.
         LinearLayout header = new LinearLayout(context);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -127,6 +148,12 @@ public class ChatPanel extends FrameLayout {
 
         View spacer = new View(context);
         header.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView stars = headerButton("\u2605", 16);
+        stars.setContentDescription("Starred messages");
+        stars.setTextColor(C_LINK);
+        stars.setOnClickListener(v -> showStarredList());
+        header.addView(stars);
 
         TextView shot = headerButton("Shot", 12);
         shot.setContentDescription("Screenshot");
@@ -161,9 +188,9 @@ public class ChatPanel extends FrameLayout {
         card.addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // Plain note about limits and screen share.
+        // Plain note about limits, screen share and the message menu.
         TextView note = new TextView(context);
-        note.setText("Files up to 50 MB. Storage 1 GB total. Screen sends still pictures; Buffy is not watching live.");
+        note.setText("Files up to 50 MB. Storage 1 GB total. Screen sends still pictures; Buffy is not watching live. Long-press a message for Copy, Share, Star, Info and reactions.");
         note.setTextColor(C_MUTED);
         note.setTextSize(10);
         note.setPadding(dp(14), dp(2), dp(14), dp(2));
@@ -401,30 +428,44 @@ public class ChatPanel extends FrameLayout {
     }
 
     /**
-     * Keyboard inset arrives here when the IME opens or closes. The card bottom margin grows
-     * by the keyboard height, so the panel and the text box sit above the keyboard.
+     * Window insets arrive here when the keyboard opens or closes, and when the navigation
+     * bar (3-button or gesture) or the display cutout changes. The card is lifted above the
+     * largest bottom inset, so the text box never sits over the Home, Back and Recents buttons.
      */
     @Override
     public WindowInsets onApplyWindowInsets(WindowInsets insets) {
-        int imeBottom;
+        int top;
+        int bottom;
         if (Build.VERSION.SDK_INT >= 30) {
-            imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
+            int ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
+            int bars = insets.getInsets(WindowInsets.Type.systemBars()).bottom;
+            int cut = insets.getInsets(WindowInsets.Type.displayCutout()).bottom;
+            bottom = KeyboardLift.bottomInset(ime, bars, cut);
+            top = Math.max(insets.getInsets(WindowInsets.Type.systemBars()).top,
+                    insets.getInsets(WindowInsets.Type.displayCutout()).top);
         } else {
-            imeBottom = Math.max(0, insets.getSystemWindowInsetBottom() - insets.getStableInsetBottom());
+            android.view.DisplayCutout cutout = insets.getDisplayCutout();
+            int cutBottom = cutout == null ? 0 : cutout.getSafeInsetBottom();
+            int cutTop = cutout == null ? 0 : cutout.getSafeInsetTop();
+            bottom = Math.max(Math.max(insets.getSystemWindowInsetBottom(), insets.getStableInsetBottom()), cutBottom);
+            top = Math.max(insets.getSystemWindowInsetTop(), cutTop);
         }
-        applyImeInset(imeBottom);
+        applyInsets(top, bottom);
         return insets;
     }
 
-    /** Lifts the card above the keyboard. Runs on the UI thread. */
-    void applyImeInset(int imeBottomPx) {
+    /** Lifts the card above the keyboard, navigation bar and cutout. Runs on the UI thread. */
+    void applyInsets(int insetTopPx, int bottomInsetPx) {
+        int newTop = KeyboardLift.topInset(statusBarPx, insetTopPx, dp(34));
         int screenHeight = getResources().getDisplayMetrics().heightPixels;
         int newBottom = KeyboardLift.bottomMargin(
-                baseBottomMargin, imeBottomPx, screenHeight, topInsetPx, dp(220));
-        if (newBottom == cardLp.bottomMargin) return;
+                baseBottomMargin, bottomInsetPx, screenHeight, newTop, dp(220));
+        if (newTop == topInsetPx && newBottom == cardLp.bottomMargin) return;
+        topInsetPx = newTop;
+        cardLp.topMargin = newTop;
         cardLp.bottomMargin = newBottom;
         card.setLayoutParams(cardLp);
-        if (imeBottomPx > 0) {
+        if (bottomInsetPx > 0) {
             scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
         }
     }
@@ -438,11 +479,17 @@ public class ChatPanel extends FrameLayout {
 
     /** Rebuilds the bubbles. Runs on the UI thread. */
     public void render(List<Message> messages, Set<String> failedKeys, Set<String> pendingKeys,
-                       Map<String, Integer> progress, boolean scrollToBottom) {
+                       Map<String, Integer> progress, boolean scrollToBottom, MessageMarks marks) {
+        this.marks = marks == null ? new MessageMarks() : marks;
+        this.lastMessages = messages == null ? Collections.<Message>emptyList() : messages;
+        this.lastFailed = failedKeys == null ? Collections.<String>emptySet() : failedKeys;
+        this.lastPending = pendingKeys == null ? Collections.<String>emptySet() : pendingKeys;
+
         boolean stick = scrollToBottom || isNearBottom();
         list.removeAllViews();
+        List<Message> shown = this.marks.visible(messages);
 
-        if (messages == null || messages.isEmpty()) {
+        if (shown.isEmpty()) {
             TextView hint = new TextView(getContext());
             hint.setText("No messages yet. Say hi to Buffy.");
             hint.setTextColor(C_MUTED);
@@ -455,7 +502,7 @@ public class ChatPanel extends FrameLayout {
             list.addView(hint, lp);
         } else {
             int maxBubble = (int) (getResources().getDisplayMetrics().widthPixels * 0.74f);
-            for (Message m : messages) {
+            for (Message m : shown) {
                 boolean mine = m.isFromMike();
 
                 LinearLayout row = new LinearLayout(getContext());
@@ -479,6 +526,10 @@ public class ChatPanel extends FrameLayout {
                         ? new float[]{big, big, big, big, small, small, big, big}
                         : new float[]{big, big, big, big, big, big, small, small};
                 bubble.setBackground(roundedRadii(mine ? solidColor(C_MIKE) : solidColor(C_BUFFY), radii));
+                bubble.setOnLongClickListener(v -> {
+                    showMessageMenu(m);
+                    return true;
+                });
                 wrap.addView(bubble, new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -492,6 +543,25 @@ public class ChatPanel extends FrameLayout {
                     shadow(file);
                     file.setOnClickListener(v -> openUrl(m.url));
                     wrap.addView(file, new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                }
+
+                String reaction = this.marks.reaction(m.key());
+                boolean starred = this.marks.isStarred(m.key());
+                if (reaction != null || starred) {
+                    StringBuilder sb = new StringBuilder();
+                    if (reaction != null) sb.append(reaction);
+                    if (starred) {
+                        if (sb.length() > 0) sb.append("  ");
+                        sb.append("\u2605 Starred");
+                    }
+                    TextView markRow = new TextView(getContext());
+                    markRow.setText(sb.toString());
+                    markRow.setTextColor(C_LINK);
+                    markRow.setTextSize(11);
+                    markRow.setPadding(dp(4), dp(3), dp(4), 0);
+                    shadow(markRow);
+                    wrap.addView(markRow, new LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
                 }
 
@@ -537,6 +607,227 @@ public class ChatPanel extends FrameLayout {
         }
     }
 
+    // ---- Message menu: Copy, Share, Star, Info, reactions, Hide on this phone ----
+
+    private void closeLayer() {
+        if (menuLayer != null) {
+            removeView(menuLayer);
+            menuLayer = null;
+        }
+    }
+
+    private FrameLayout newLayer() {
+        closeLayer();
+        FrameLayout layer = new FrameLayout(getContext());
+        layer.setBackgroundColor(0x99000000);
+        layer.setClickable(true);
+        layer.setOnClickListener(v -> closeLayer());
+        return layer;
+    }
+
+    private void addLayer(FrameLayout layer, LinearLayout sheet, int gravity, int marginSide, int marginBottom) {
+        FrameLayout.LayoutParams sheetLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        sheetLp.gravity = gravity;
+        sheetLp.setMargins(dp(marginSide), 0, dp(marginSide), marginBottom);
+        layer.addView(sheet, sheetLp);
+        addView(layer, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        menuLayer = layer;
+    }
+
+    private LinearLayout sheetBox() {
+        LinearLayout sheet = new LinearLayout(getContext());
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setClickable(true);
+        sheet.setBackground(rounded(solidColor(C_PANEL), dp(20), solidColor(C_STROKE), 1));
+        sheet.setPadding(dp(14), dp(12), dp(14), dp(10));
+        return sheet;
+    }
+
+    private TextView menuRow(String label, View.OnClickListener click) {
+        TextView tv = new TextView(getContext());
+        tv.setText(label);
+        tv.setTextColor(C_TEXT);
+        tv.setTextSize(15);
+        tv.setPadding(dp(4), dp(11), dp(4), dp(11));
+        tv.setClickable(true);
+        tv.setOnClickListener(click);
+        return tv;
+    }
+
+    private void showMessageMenu(final Message m) {
+        FrameLayout layer = newLayer();
+        LinearLayout sheet = sheetBox();
+
+        TextView preview = new TextView(getContext());
+        preview.setText(firstLine(m.text));
+        preview.setTextColor(C_MUTED);
+        preview.setTextSize(12);
+        preview.setMaxLines(1);
+        preview.setEllipsize(TextUtils.TruncateAt.END);
+        sheet.addView(preview);
+
+        // Reaction row
+        LinearLayout reactions = new LinearLayout(getContext());
+        reactions.setOrientation(LinearLayout.HORIZONTAL);
+        reactions.setPadding(0, dp(8), 0, dp(4));
+        String current = marks.reaction(m.key());
+        for (final String emoji : MessageMarks.REACTIONS) {
+            TextView e = new TextView(getContext());
+            e.setText(emoji);
+            e.setTextSize(20);
+            e.setGravity(Gravity.CENTER);
+            e.setPadding(dp(4), dp(4), dp(4), dp(4));
+            boolean selected = emoji.equals(current);
+            e.setBackground(rounded(selected ? solidColor(C_MIKE) : solidColor(C_INPUT), dp(12), solidColor(C_STROKE), 1));
+            e.setClickable(true);
+            e.setOnClickListener(v -> {
+                closeLayer();
+                listener.onReact(m, emoji);
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            lp.rightMargin = dp(4);
+            reactions.addView(e, lp);
+        }
+        sheet.addView(reactions);
+
+        sheet.addView(menuRow("Copy", v -> {
+            copyMessage(m);
+            closeLayer();
+        }));
+        sheet.addView(menuRow("Share", v -> {
+            shareMessage(m);
+            closeLayer();
+        }));
+        sheet.addView(menuRow(marks.isStarred(m.key()) ? "Unstar" : "Star", v -> {
+            closeLayer();
+            listener.onStar(m);
+        }));
+
+        final TextView info = new TextView(getContext());
+        info.setText("Time: " + MessageMarks.formatTime(m.at)
+                + "\nStatus: " + MessageMarks.deliveryText(m, lastFailed, lastPending));
+        info.setTextColor(C_TEXT);
+        info.setTextSize(12);
+        info.setPadding(dp(4), dp(2), dp(4), dp(8));
+        info.setVisibility(View.GONE);
+        sheet.addView(info);
+        sheet.addView(menuRow("Info", v -> info.setVisibility(
+                info.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE)));
+
+        sheet.addView(menuRow("Hide on this phone", v -> {
+            closeLayer();
+            listener.onHide(m);
+        }));
+        TextView hideNote = new TextView(getContext());
+        hideNote.setText("Hides it here only. The vault row keeps it.");
+        hideNote.setTextColor(C_MUTED);
+        hideNote.setTextSize(10);
+        hideNote.setPadding(dp(4), 0, dp(4), dp(2));
+        sheet.addView(hideNote);
+
+        addLayer(layer, sheet, Gravity.BOTTOM, 10, cardLp.bottomMargin + dp(6));
+    }
+
+    private void showStarredList() {
+        FrameLayout layer = newLayer();
+        LinearLayout sheet = sheetBox();
+
+        TextView title = new TextView(getContext());
+        title.setText("Starred messages");
+        title.setTextColor(C_TEXT);
+        title.setTextSize(16);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        sheet.addView(title);
+
+        List<Message> starred = marks.starredMessages(lastMessages);
+        ScrollView listScroll = new ScrollView(getContext());
+        LinearLayout listBox = new LinearLayout(getContext());
+        listBox.setOrientation(LinearLayout.VERTICAL);
+        if (starred.isEmpty()) {
+            TextView none = new TextView(getContext());
+            none.setText("No starred messages yet. Long-press a message and tap Star.");
+            none.setTextColor(C_MUTED);
+            none.setTextSize(13);
+            none.setPadding(0, dp(10), 0, dp(6));
+            listBox.addView(none);
+        } else {
+            for (final Message m : starred) {
+                LinearLayout row = new LinearLayout(getContext());
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setPadding(0, dp(8), 0, dp(8));
+                TextView txt = new TextView(getContext());
+                txt.setText(m.text);
+                txt.setTextColor(C_TEXT);
+                txt.setTextSize(14);
+                txt.setMaxLines(4);
+                txt.setEllipsize(TextUtils.TruncateAt.END);
+                row.addView(txt);
+                LinearLayout metaRow = new LinearLayout(getContext());
+                metaRow.setOrientation(LinearLayout.HORIZONTAL);
+                metaRow.setGravity(Gravity.CENTER_VERTICAL);
+                TextView meta = new TextView(getContext());
+                meta.setText((m.isFromMike() ? "From Mike" : "From Buffy")
+                        + " \u00b7 " + MessageMarks.formatTime(m.at));
+                meta.setTextColor(C_MUTED);
+                meta.setTextSize(11);
+                metaRow.addView(meta, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                TextView unstar = new TextView(getContext());
+                unstar.setText("Unstar");
+                unstar.setTextColor(C_LINK);
+                unstar.setTextSize(12);
+                unstar.setPadding(dp(10), dp(4), dp(4), dp(4));
+                unstar.setClickable(true);
+                unstar.setOnClickListener(v -> {
+                    closeLayer();
+                    listener.onStar(m);
+                });
+                metaRow.addView(unstar);
+                row.addView(metaRow);
+                listBox.addView(row);
+            }
+        }
+        listScroll.addView(listBox);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = dp(4);
+        sheet.addView(listScroll, slp);
+
+        TextView close = new TextView(getContext());
+        close.setText("Close");
+        close.setTextColor(C_TEXT);
+        close.setTextSize(14);
+        close.setGravity(Gravity.CENTER);
+        close.setPadding(dp(10), dp(10), dp(10), dp(10));
+        close.setClickable(true);
+        close.setOnClickListener(v -> closeLayer());
+        sheet.addView(close);
+
+        addLayer(layer, sheet, Gravity.CENTER, 14, 0);
+    }
+
+    private void copyMessage(Message m) {
+        try {
+            ClipboardManager cm = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("Buffy message", m.text));
+            Toast.makeText(getContext(), "Copied", Toast.LENGTH_SHORT).show();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void shareMessage(Message m) {
+        try {
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType("text/plain");
+            i.putExtra(Intent.EXTRA_TEXT, m.text);
+            Intent chooser = Intent.createChooser(i, "Share message");
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(chooser);
+        } catch (Exception ignored) {
+        }
+    }
+
     private String attachmentLabel(Message m) {
         String what;
         if ("screen".equals(m.kind)) what = "Screen picture";
@@ -571,7 +862,7 @@ public class ChatPanel extends FrameLayout {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        // Let the panel handle Back even before the text box is tapped, and ask for IME insets.
+        // Let the panel handle Back even before the text box is tapped, and ask for insets.
         post(this::requestFocus);
         requestApplyInsets();
     }
@@ -594,7 +885,11 @@ public class ChatPanel extends FrameLayout {
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
             if (event.getAction() == KeyEvent.ACTION_UP) {
-                listener.onClose();
+                if (menuLayer != null) {
+                    closeLayer();
+                } else {
+                    listener.onClose();
+                }
             }
             return true;
         }

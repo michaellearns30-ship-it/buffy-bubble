@@ -7,7 +7,7 @@ send pictures, videos and files: they upload to Supabase Storage and the row mes
 the public link and the file facts.
 
 - Package: `com.buffy.bubble`
-- Version: `0.3.0` (versionCode 4)
+- Version: `0.4.0` (versionCode 5)
 - Min Android: 8.0 (API 26). Built and tested against Android 15 (API 35).
 - Cost: none. No paid services, no AI model or API key inside the app.
 
@@ -22,8 +22,8 @@ the public link and the file facts.
    overlay window is small and not focusable, so taps behind it still reach the app under it.
    A small red dot on the tab or bubble shows unread messages (see item 9).
 2. **Chat panel** - tap the tab to open a dark panel at once with the cached messages.
-   Newest messages are at the bottom. The header has **Shot** (screenshot), **-** (minimize)
-   and **X** (close):
+   Newest messages are at the bottom. The header has **★** (starred list), **Shot**
+   (screenshot), **-** (minimize) and **X** (close):
    - **Minimize** hides the panel back to the side tab and keeps the text in the text box
      as a draft for next time. Nothing is closed and the bubble stays.
    - **Close** (or Back) hides the panel back to the side tab and drops the unsent text.
@@ -33,6 +33,11 @@ the public link and the file facts.
      kept). The bubble service keeps running and the tab stays on screen.
    - When the keyboard opens, the panel reads the keyboard (IME) inset and lifts the chat
      card above the keyboard, so the text box stays visible.
+   - The panel also reads the system bar insets (3-button navigation bar or gesture bar)
+     and the display cutout. The bottom of the chat card sits above the navigation bar
+     area, with the keyboard closed and open. It lifts by the largest bottom inset
+     (keyboard, navigation bar or cutout), not their sum. Android 11+ uses
+     `WindowInsets.Type.systemBars() | ime() | displayCutout()`.
    - **Opacity**: tap the Opacity chip above the text box to show a slider from 40% to 100%
      for the panel background. Lower values let Mike see the game or app behind the panel.
      The choice is remembered. Message bubbles, chips and the text box never go below 90%
@@ -86,24 +91,8 @@ the public link and the file facts.
    - Public link: `/storage/v1/object/public/buffy-bubble/{path}`.
    - A **public** bucket is the route that works with only the publishable key. Buffy can
      fetch the link with no signed link and no service key. The bucket has no auto-delete.
-   - The publishable key cannot create a bucket. Mike must create the public bucket
-     `buffy-bubble` once in the Supabase dashboard (Storage > New bucket, Public bucket
-     on) and allow anon insert/select for it. Until then, file uploads end in
-     "Failed · Tap to retry" and no row message is written.
-
-   Example policies (Dashboard > Storage > Policies, or SQL editor):
-
-   ```sql
-   -- allow the app (anon publishable key) to upload into the buffy-bubble bucket
-   create policy "buffy bubble upload"
-   on storage.objects for insert to anon
-   with check (bucket_id = 'buffy-bubble');
-
-   -- allow reading objects in the buffy-bubble bucket
-   create policy "buffy bubble read"
-   on storage.objects for select to anon
-   using (bucket_id = 'buffy-bubble');
-   ```
+   - The bucket `buffy-bubble` now exists and works with the publishable key (Buffy tested
+     upload and public read).
 
 7. **Screenshot button** - the **Shot** button in the panel header takes a picture of what
    is behind the bubble:
@@ -124,7 +113,24 @@ the public link and the file facts.
    bubble) while the panel is closed and: a reply from Buffy is in the vault row and Mike
    has not opened it yet, or a message from Mike is sending or waiting for a retry. The
    dot clears when the panel opens; replies seen while the panel is open stay seen.
-10. **Quick Settings tile** - "Buffy Bubble" tile opens the chat panel (or the setup screen
+10. **Message menu** - long-press any message bubble (from Mike or from Buffy) to open a
+    small menu:
+    - **Copy** - copies the message text to the clipboard and shows a short "Copied" toast.
+    - **Share** - opens the Android share sheet with the message text.
+    - **Star / Unstar** - marks the message with a star. Starred messages are kept on the
+      phone and show a "★ Starred" mark under the bubble. The ★ button in the panel header
+      opens the list of starred messages (with Unstar on each row).
+    - **Info** - shows the message time and the delivery state from the message data
+      (Delivered, Sending, Failed, or From Buffy in the vault row).
+    - **Reactions** - a row of six emoji (thumbs up, thumbs down, heart, laugh, surprise,
+      sad). Tap one to set it, tap the same one again to remove it. The reaction shows
+      under the bubble.
+    - **Hide on this phone** - hides the message in the app only. The menu says so: "Hides
+      it here only. The vault row keeps it." The anon key cannot delete from the vault row,
+      so the row is never changed.
+    - Stars, reactions and hidden messages are stored on the phone only (app prefs), so the
+      shared row format Buffy reads is not changed. Forward and Select more are not built.
+11. **Quick Settings tile** - "Buffy Bubble" tile opens the chat panel (or the setup screen
     if the permission is off). Add it from the Quick Settings edit screen.
 
 ## Project layout
@@ -135,6 +141,7 @@ app/src/main/java/com/buffy/bubble/
   BubbleService.java        foreground service, overlay windows, polling loop, cache, send actions
   BubbleView.java           the draggable chat head: side tab, slide out/in, red dot (custom view)
   BubbleState.java          pure state: opacity clamp, unread dot, draft on minimize vs close
+  MessageMarks.java         local stars, reactions, hidden messages, time and delivery text
   ChatPanel.java            the dark chat panel with toolbar, opacity slider, keyboard lift
   BubbleTileService.java    Quick Settings tile
   ChatEngine.java           send / upload / delivered / failed / poll logic (pure Java, tested)
@@ -153,6 +160,7 @@ app/src/test/java/com/buffy/bubble/
   StorageClientTest.java    storage upload request, public link, honest errors
   KeyboardLiftTest.java     panel lifts by the simulated keyboard inset
   BubbleStateTest.java      opacity clamp, unread dot state, minimize vs close draft
+  MessageMarksTest.java     reactions, stars, hidden filter, JSON round trip, info text
   LiveSupabaseCheck.java    manual live check (run by hand, not part of gradle test)
 keystore/buffy-bubble.jks release signing key (self-signed, sideload only)
 release/                    signed APK checksums for released versions
@@ -184,7 +192,7 @@ Unit tests run on the normal JVM with JUnit 4:
 gradle testDebugUnitTest
 ```
 
-63 tests cover: message ordering, de-dupe, row JSON format, attachment fields, cache
+81 tests cover: message ordering, de-dupe, row JSON format, attachment fields, cache
 round trip, Sending -> Delivered only after row read-back, Failed on save failure or
 missing from the row, retry, ntfy after confirmed delivery, polling for Buffy replies,
 keyboard lift math, file size formatting and limits, Storage upload request and public
@@ -192,7 +200,10 @@ link, upload progress, attachment upload failure and retry, no second upload whe
 the row save failed, too-big file rejection before any network call, screen still
 messages, opacity clamp (40..100) and solid control alpha at the lowest opacity, unread
 red dot state (Buffy replies, sending, waiting, clears on open, replies seen while open),
-and minimize (keeps draft) vs close (drops draft).
+minimize (keeps draft) vs close (drops draft), navigation bar and cutout inset lift
+(3-button bar, gesture bar, keyboard open, cutout, never the sum), and message marks
+(reaction set/replace/remove, star toggle and starred list order, hide filter, JSON
+round trip, time and delivery text).
 
 The live row check is manual and uses the real network. It needs only the four pure-Java
 classes plus the `org.json` jar (the Gradle cache has it after a test run):
@@ -225,6 +236,10 @@ publishable key cannot delete rows, so that self-test row stays in the table.
   content, Send / Retake / Cancel, and that nothing appears in Photos.
 - The opacity slider look on the phone at 40% over a bright game screen.
 - The red dot and count look on the tab over other apps.
+- The chat card sitting above the 3-button navigation bar or gesture bar on the phone,
+  with the keyboard closed and open.
+- The long-press message menu on the phone: Copy toast, Share sheet, Star and the starred
+  list, Info, reactions, Hide on this phone, and that they stay after an app restart.
 
 ## Install on a OnePlus 12 (ColorOS / OxygenOS)
 

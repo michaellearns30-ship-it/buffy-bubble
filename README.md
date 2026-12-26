@@ -13,7 +13,7 @@ videos shared with Buffy are kept in one `Buffy` folder on the phone, and files 
 than 30 days are deleted automatically.
 
 - Package: `com.buffy.bubble`
-- Version: `0.7.0` (versionCode 8)
+- Version: `0.7.1` (versionCode 9)
 - Min Android: 8.0 (API 26). Built and tested against Android 15 (API 35).
 - Cost: none. No paid services, no AI model or API key inside the app.
 
@@ -228,7 +228,6 @@ app/src/test/java/com/buffy/bubble/
   BuffyFolderTest.java      30 day clean-up oldest first, newer files kept, copy and names
   WakeTest.java             "check bubble" wake text match (case, spaces, other text)
   LiveSupabaseCheck.java    manual live check (run by hand, not part of gradle test)
-keystore/buffy-bubble.jks release signing key (self-signed, sideload only)
 release/                    signed APK checksums for released versions
 ```
 
@@ -244,9 +243,26 @@ gradle testDebugUnitTest
 
 (`gradle wrapper` adds `./gradlew` if you want the wrapper scripts.)
 
-The APK is signed with `keystore/buffy-bubble.jks` (alias `buffy-bubble`,
-password `buffyBubble2026`). That key is committed on purpose so future versions can be
-signed with the same key and installed over this one. It has no store value.
+The release APK is signed in GitHub Actions with a key that is not in the repo.
+The workflow writes the key from the `BUFFY_BUBBLE_KEYSTORE_BASE64` secret to
+`$RUNNER_TEMP` (outside the repo), passes the other secrets as env vars, and
+`app/build.gradle` reads them with no fallback values. CI fails if the APK
+certificate is not the expected one. To build a signed release by hand, set
+`BUFFY_BUBBLE_KEYSTORE_FILE`, `BUFFY_BUBBLE_STORE_PASSWORD`,
+`BUFFY_BUBBLE_KEY_ALIAS` and `BUFFY_BUBBLE_KEY_PASSWORD` in your shell.
+
+### The old signing key is dead
+
+The old key `keystore/buffy-bubble.jks` was committed in this public repo with
+its passwords in `app/build.gradle`. Anyone could read them and sign a fake
+update. That key is treated as leaked and must never be used again. It was
+removed from the repo in v0.7.1 (it is still in older git history, so do not
+trust it). The new key is kept only in GitHub Actions secrets. Its certificate
+SHA-256 is
+`10e5f3a48b5b23e2d90fafd5c2186ace058bc8470f0ba72806f180c8ec91f39d`.
+
+Because the signing key changed, Android will refuse to install v0.7.1 over an
+older version. Uninstall the old app first, then install the new APK fresh.
 
 Set `ANDROID_HOME` or create `local.properties` with `sdk.dir=...`.
 
@@ -329,6 +345,8 @@ publishable key cannot delete rows, so that self-test row stays in the table.
 
 ## Install on a OnePlus 12 (ColorOS / OxygenOS)
 
+0. If an older Buffy Bubble is installed, uninstall it first. v0.7.1 uses a new signing
+   key, so Android will refuse to update over the old install.
 1. Copy the APK to the phone, or open the release asset link on the phone.
 2. Tap the APK. If asked, allow "Install unknown apps" for Files or Chrome.
 3. Open **Buffy Bubble**.

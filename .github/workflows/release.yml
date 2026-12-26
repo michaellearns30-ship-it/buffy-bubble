@@ -8,7 +8,6 @@ on:
       - 'build.gradle'
       - 'settings.gradle'
       - 'gradle.properties'
-      - 'keystore/**'
       - '.github/workflows/release.yml'
   workflow_dispatch:
 
@@ -42,11 +41,40 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null 2>&1 || true
 
+      - name: Write release keystore outside the repo
+        env:
+          KEYSTORE_B64: ${{ secrets.BUFFY_BUBBLE_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::Secret BUFFY_BUBBLE_KEYSTORE_BASE64 is not set."
+            exit 1
+          fi
+          KEYSTORE_PATH="$RUNNER_TEMP/buffy-bubble.p12"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          echo "BUFFY_BUBBLE_KEYSTORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
       - name: Run unit tests
         run: gradle testDebugUnitTest --no-daemon
 
       - name: Build signed release APK
+        env:
+          BUFFY_BUBBLE_STORE_PASSWORD: ${{ secrets.BUFFY_BUBBLE_STORE_PASSWORD }}
+          BUFFY_BUBBLE_KEY_ALIAS: ${{ secrets.BUFFY_BUBBLE_KEY_ALIAS }}
+          BUFFY_BUBBLE_KEY_PASSWORD: ${{ secrets.BUFFY_BUBBLE_KEY_PASSWORD }}
         run: gradle assembleRelease --no-daemon
+
+      - name: Check release certificate
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          GOT=$("$BT/apksigner" verify --print-certs "$APK" | grep -m1 'certificate SHA-256 digest' | awk '{print $NF}')
+          WANT="10e5f3a48b5b23e2d90fafd5c2186ace058bc8470f0ba72806f180c8ec91f39d"
+          echo "APK certificate SHA-256: $GOT"
+          if [ "$GOT" != "$WANT" ]; then
+            echo "::error::APK certificate SHA-256 is $GOT, expected $WANT"
+            exit 1
+          fi
 
       - name: Prepare APK and checksum
         run: |
@@ -55,6 +83,47 @@ jobs:
           mkdir -p out
           cp app/build/outputs/apk/release/app-release.apk "out/buffy-bubble-v${VERSION}.apk"
           cd out
+          sha256sum "buffy-bubble-v${VERSION}.apk" | awk '{print $1}' > "buffy-bubble-v${VERSION}.apk.sha256"
+          cat "buffy-bubble-v${VERSION}.apk.sha256"
+
+      - name: Upload APK for Safe Install Check
+        uses: actions/upload-artifact@v4
+        with:
+          name: buffy-bubble-apk
+          path: out/buffy-bubble-v*.apk
+          retention-days: 7
+
+      - name: Remove keystore from runner
+        if: always()
+        run: rm -f "$RUNNER_TEMP/buffy-bubble.p12"
+
+  safe-install-check:
+    needs: build
+    permissions:
+      contents: read
+    uses: michaellearns30-ship-it/safe-install-check/.github/workflows/safe-install-check.yml@main
+    with:
+      artifact_name: buffy-bubble-apk
+
+  release:
+    needs: [build, safe-install-check]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: buffy-bubble-apk
+          path: out
+
+      - name: Prepare checksum
+        run: |
+          VERSION=$(grep -oE "versionName '[^']+'" app/build.gradle | head -1 | cut -d"'" -f2)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          cd out
+          ls -l
           sha256sum "buffy-bubble-v${VERSION}.apk" | awk '{print $1}' > "buffy-bubble-v${VERSION}.apk.sha256"
           cat "buffy-bubble-v${VERSION}.apk.sha256"
 

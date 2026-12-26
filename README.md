@@ -13,8 +13,8 @@ videos shared with Buffy are kept in one `Buffy` folder on the phone, and files 
 than 30 days are deleted automatically.
 
 - Package: `com.buffy.bubble`
-- Version: `0.7.1` (versionCode 9)
-- Min Android: 8.0 (API 26). Built and tested against Android 15 (API 35).
+- Version: `0.7.2` (versionCode 10)
+- Min Android: 8.0 (API 26). Built against Android 16 (API 36). Target Android 16 (API 36).
 - Cost: none. No paid services, no AI model or API key inside the app.
 
 ## What it does
@@ -233,7 +233,7 @@ release/                    signed APK checksums for released versions
 
 ## Build
 
-Use Gradle 8.7 with JDK 17 and the Android SDK (platform 35, build-tools 35.0.0).
+Use Gradle 8.7 with JDK 17 and the Android SDK (platform 36, build-tools 36.0.0).
 
 ```sh
 gradle assembleRelease
@@ -342,11 +342,12 @@ publishable key cannot delete rows, so that self-test row stays in the table.
   the setup screen.
 - The Wake button on the phone: the toast (`Wake ping sent` / `Wake ping failed`), the ntfy
   notification with title `Wake Buffy`, and that the Tasker profile really wakes Buffy.
+- Android 16 (API 36) edge-to-edge display on the phone: with targetSdk 36 Android draws
+  the app behind the system bars. Check that the setup screen and the chat panel still
+  sit clear of the status bar, navigation bar and cutout, with the keyboard closed and open.
 
 ## Install on a OnePlus 12 (ColorOS / OxygenOS)
 
-0. If an older Buffy Bubble is installed, uninstall it first. v0.7.1 uses a new signing
-   key, so Android will refuse to update over the old install.
 1. Copy the APK to the phone, or open the release asset link on the phone.
 2. Tap the APK. If asked, allow "Install unknown apps" for Files or Chrome.
 3. Open **Buffy Bubble**.

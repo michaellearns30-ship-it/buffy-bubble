@@ -36,10 +36,10 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Ensure Android platform 35
+      - name: Ensure Android platform 36
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null 2>&1 || true
 
       - name: Write release keystore outside the repo
         env:
@@ -67,7 +67,7 @@ jobs:
       - name: Check release certificate
         run: |
           APK=app/build/outputs/apk/release/app-release.apk
-          BT="$ANDROID_HOME/build-tools/35.0.0"
+          BT="$ANDROID_HOME/build-tools/36.0.0"
           GOT=$("$BT/apksigner" verify --print-certs "$APK" | grep -m1 'certificate SHA-256 digest' | awk '{print $NF}')
           WANT="10e5f3a48b5b23e2d90fafd5c2186ace058bc8470f0ba72806f180c8ec91f39d"
           echo "APK certificate SHA-256: $GOT"

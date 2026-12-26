@@ -10,16 +10,22 @@ android {
         applicationId 'com.buffy.bubble'
         minSdk 26
         targetSdk 35
-        versionCode 8
-        versionName '0.7.0'
+        versionCode 9
+        versionName '0.7.1'
     }
 
     signingConfigs {
         release {
-            storeFile rootProject.file('keystore/buffy-bubble.jks')
-            storePassword 'buffyBubble2026'
-            keyAlias 'buffy-bubble'
-            keyPassword 'buffyBubble2026'
+            // The release key is not in the repo. CI writes it from GitHub
+            // secrets to a path outside the repo and sets these env vars.
+            // No hardcoded passwords or key paths.
+            def storePath = System.getenv('BUFFY_BUBBLE_KEYSTORE_FILE')
+            if (storePath) {
+                storeFile file(storePath)
+                storePassword System.getenv('BUFFY_BUBBLE_STORE_PASSWORD')
+                keyAlias System.getenv('BUFFY_BUBBLE_KEY_ALIAS')
+                keyPassword System.getenv('BUFFY_BUBBLE_KEY_PASSWORD')
+            }
         }
     }
 
